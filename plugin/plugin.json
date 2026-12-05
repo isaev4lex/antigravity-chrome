@@ -1,7 +1,18 @@
 {
   "name": "chrome-bridge",
-  "displayName": "Antigravity for Chrome",
+  "displayName": "Chrome Bridge",
   "version": "3.5.0",
+  "description": "OWASP-hardened MV3 Chrome extension, Side Panel, live cursor/HUD, and kernel-verified Native Messaging MCP server with 1:1 Conversation-to-Tab-Group isolation and zero TCP ports.",
   "logo": "assets/logo.svg",
-  "description": "Hardened MV3 Chrome extension with 1:1 Conversation-to-Tab-Group binding, auto-titled blue groups, real Antigravity models, visible user-message hook sync, live Gemini sapphire cursor/HUD, and kernel-verified Native Messaging MCP server."
+  "author": {
+    "name": "Alex Isaev",
+    "url": "https://github.com/isaev4lex"
+  },
+  "homepage": "https://github.com/isaev4lex/antigravity-chrome",
+  "repository": "https://github.com/isaev4lex/antigravity-chrome",
+  "suggestedPrompts": [
+    "Summarize the active Chrome tab and extract key takeaways",
+    "Open example.com in a background tab in this group and inspect its main actions",
+    "Check console errors on the current grouped Chrome tab"
+  ]
 }

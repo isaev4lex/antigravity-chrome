@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "local_chrome": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/server/mcp-server.mjs"],
+      "env": {
+        "AG_CHROME_BRIDGE_VERSION": "3.5.0",
+        "NODE_OPTIONS": ""
+      }
+    }
+  }
+}
