@@ -1,0 +1,17 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+node_modules/
+*.log
+*.sock
+*.lock
+*.tmp*
+secret.token
+policy.json
+.env
+.env.*
+*.pem
+*.key
+.vscode/
+.idea/
+coverage/

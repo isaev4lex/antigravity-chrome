@@ -1,0 +1,723 @@
+#!/usr/bin/env node
+/**
+ * Security, capability-membrane, and resilience test suite for:
+ * - server/mcp-server.mjs (SchemaGuard, ScreenshotFileGuard, McpStdioServer)
+ * - extension/background/security-policy.js (UrlAccessPolicy, CdpCommandGuard, PayloadSanitizer)
+ * - extension/background/group-enforcer.js (installGroupCapabilityMembrane)
+ * - extension/background/tab-group-coordinator.js (TabGroupCoordinator)
+ * - extension/background/action-controller.js (BrowserActionController + zero-debugger fallbacks)
+ */
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import url from "node:url";
+
+const REPO_ROOT = path.resolve(path.dirname(url.fileURLToPath(import.meta.url)), "..");
+
+import {
+  McpStdioServer,
+  SchemaGuard,
+  ScreenshotFileGuard,
+  TOOL_DEFINITIONS,
+} from "../server/mcp-server.mjs";
+import {
+  CdpCommandGuard,
+  SecurityViolationError,
+  UrlAccessPolicy,
+} from "../extension/background/security-policy.js";
+import { installGroupCapabilityMembrane } from "../extension/background/group-enforcer.js";
+import {
+  ContentScriptInjector,
+  TabGroupCoordinator,
+} from "../extension/background/tab-group-coordinator.js";
+import { BrowserActionController } from "../extension/background/action-controller.js";
+import { DebuggerSessionPool } from "../extension/background/debugger-session-pool.js";
+import { SidePanelHub } from "../extension/background/sidepanel-hub.js";
+import { PANEL_PORT_NAME } from "../extension/background/constants.js";
+
+async function expectRejects(fn, codeOrPattern, label) {
+  let threw = false;
+  try {
+    await fn();
+  } catch (err) {
+    threw = true;
+    const hay = `${err?.code || ""} ${err?.message || err}`;
+    if (codeOrPattern instanceof RegExp) {
+      assert.match(hay, codeOrPattern, `${label}: unexpected error "${hay}"`);
+    } else if (codeOrPattern) {
+      assert.ok(hay.includes(codeOrPattern), `${label}: expected "${codeOrPattern}" in "${hay}"`);
+    }
+  }
+  assert.ok(threw, `${label}: expected rejection, but succeeded`);
+}
+
+function expectThrows(fn, codeOrPattern, label) {
+  let threw = false;
+  try {
+    fn();
+  } catch (err) {
+    threw = true;
+    const hay = `${err?.code || ""} ${err?.message || err}`;
+    if (codeOrPattern instanceof RegExp) {
+      assert.match(hay, codeOrPattern, `${label}: unexpected error "${hay}"`);
+    } else if (codeOrPattern) {
+      assert.ok(hay.includes(codeOrPattern), `${label}: expected "${codeOrPattern}" in "${hay}"`);
+    }
+  }
+  assert.ok(threw, `${label}: expected throw, but succeeded`);
+}
+
+async function runTests() {
+  console.log("1. Testing SchemaGuard & ScreenshotFileGuard...");
+  {
+    const pressKeySpec = TOOL_DEFINITIONS.find((t) => t.name === "chrome_press_key");
+    assert.ok(pressKeySpec);
+
+    const cleaned = SchemaGuard.validate(
+      TOOL_DEFINITIONS.find((t) => t.name === "chrome_click").inputSchema,
+      JSON.parse('{"tabId": 5, "ref": null, "__proto__": {"polluted": true}}')
+    );
+    assert.equal(cleaned.tabId, 5);
+    assert.equal("ref" in cleaned, false);
+    assert.equal({}.polluted, undefined);
+
+    expectThrows(
+      () =>
+        SchemaGuard.validate(pressKeySpec.inputSchema, {
+          tabId: 5,
+          key: "Enter",
+          modifiers: ["ctrl", "super_evil"],
+        }),
+      /modifiers\[1\]/,
+      "Invalid array item enum"
+    );
+
+    const fakeSshSub = path.join(os.homedir(), ".ssh", `ag_never_create_${process.pid}`, "x.png");
+    const fakeSshParent = path.dirname(fakeSshSub);
+    expectThrows(
+      () => ScreenshotFileGuard.writeSafe(fakeSshSub, "iVBORw0KGgo="),
+      /protected directory/,
+      "Block ~/.ssh write"
+    );
+    assert.equal(fs.existsSync(fakeSshParent), false, "Must NOT mkdir inside ~/.ssh before check!");
+
+    for (const badPath of [
+      "/etc/evil.png",
+      "/private/etc/evil.png",
+      "/PRIVATE/ETC/evil.png",
+      path.join(os.homedir(), ".gemini", "chrome-bridge", "evil.png"),
+      path.join(os.homedir(), ".gemini", "config", "evil.png"),
+    ]) {
+      expectThrows(
+        () => ScreenshotFileGuard.writeSafe(badPath, "iVBORw0KGgo="),
+        /protected directory/,
+        `Block ${badPath}`
+      );
+    }
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-shot-test-"));
+    try {
+      expectThrows(
+        () => ScreenshotFileGuard.writeSafe(path.join(tmpDir, ".hidden.png"), "iVBORw0KGgo="),
+        /dotfile/,
+        "Block dotfile"
+      );
+      expectThrows(
+        () => ScreenshotFileGuard.writeSafe(path.join(tmpDir, "shell.sh"), "iVBORw0KGgo="),
+        /\.png, \.jpg, or \.jpeg/,
+        "Block non-image extension"
+      );
+
+      const symTarget = path.join(tmpDir, "real.png");
+      fs.writeFileSync(symTarget, "orig");
+      const symLink = path.join(tmpDir, "link.png");
+      fs.symlinkSync(symTarget, symLink);
+      expectThrows(
+        () => ScreenshotFileGuard.writeSafe(symLink, "iVBORw0KGgo="),
+        /symbolic link/,
+        "Block symlink overwrite"
+      );
+
+      const okOut = ScreenshotFileGuard.writeSafe(path.join(tmpDir, "sub", "valid.png"), "iVBORw0KGgo=");
+      const st = fs.statSync(okOut);
+      assert.equal(st.mode & 0o777, 0o600, "Written screenshot must have 0600 permissions");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+
+  console.log("2. Testing UrlAccessPolicy & CdpCommandGuard...");
+  {
+    const policy = new UrlAccessPolicy();
+
+    const mustBlockUrls = [
+      "http://169.254.169.254/latest/meta-data/",
+      "http://169.254.169.254./latest/meta-data/",
+      "http://169.254.170.2/v2/credentials",
+      "http://0.0.0.0:8080/",
+      "http://[::]/",
+      "http://[::ffff:169.254.169.254]/",
+      "http://[fe80::1]/",
+      "http://[fd00:ec2::254]/",
+      "http://[fd00:0ec2:0:0:0:0:0:0254]/",
+      "http://metadata.google.internal/",
+      "http://metadata.google.internal./",
+      "https://chrome.google.com/webstore/detail/abc",
+      "https://chromewebstore.google.com/detail/abc",
+      "file:///etc/passwd",
+      "javascript:alert(1)",
+      "chrome://settings",
+      "chrome-extension://otherext/popup.html",
+    ];
+
+    for (const u of mustBlockUrls) {
+      assert.equal(policy.isAutomatableTabUrl(u), false, `isAutomatableTabUrl must block ${u}`);
+      assert.throws(
+        () => policy.validateNavigationTarget(u),
+        (err) => err instanceof SecurityViolationError && Boolean(err.code),
+        `validateNavigationTarget ${u}`
+      );
+      assert.throws(
+        () => policy.assertSubframeUrlAllowed(u),
+        (err) => err instanceof SecurityViolationError && Boolean(err.code),
+        `assertSubframeUrlAllowed ${u}`
+      );
+    }
+
+    const mustAllowUrls = [
+      "https://app.example.com/dashboard",
+      "https://mail.example.org/inbox",
+      "http://192.168.1.50:3000/",
+      "http://localhost:8000/admin",
+      "http://127.0.0.1:5173/",
+    ];
+    for (const u of mustAllowUrls) {
+      assert.equal(policy.isAutomatableTabUrl(u), true, `isAutomatableTabUrl must allow ${u}`);
+      assert.ok(policy.validateNavigationTarget(u));
+      policy.assertSubframeUrlAllowed(u);
+    }
+
+    for (const blockedMethod of [
+      "Network.getAllCookies",
+      "Network.deleteCookies",
+      "Network.clearBrowserCookies",
+      "Storage.getCookies",
+      "Storage.clearDataForOrigin",
+      "IndexedDB.requestData",
+      "CacheStorage.requestEntries",
+      "ServiceWorker.enable",
+      "BackgroundService.startObserving",
+      "DOM.setFileInputFiles",
+      "IO.read",
+      "FileSystem.requestDirectoryContent",
+      "Page.setBypassCSP",
+      "Security.setOverrideCertificateErrors",
+      "Target.createTarget",
+      "Fetch.enable",
+    ]) {
+      expectThrows(() => CdpCommandGuard.assertAllowed(blockedMethod), "BLOCKED_CDP_METHOD", blockedMethod);
+    }
+
+    for (const allowedMethod of ["Page.getLayoutMetrics", "Input.dispatchMouseEvent", "Performance.getMetrics"]) {
+      CdpCommandGuard.assertAllowed(allowedMethod);
+    }
+  }
+
+  console.log("3. Testing Capability Membrane, 1:1 Group Isolation & Zero-Debugger Fallbacks...");
+  {
+    const CONV_A = "aaaa1111-2222-3333-4444-555555555555";
+    const CONV_B = "bbbb1111-2222-3333-4444-555555555555";
+
+    const mockTabs = new Map([
+      [10, { id: 10, windowId: 1, groupId: -1, index: 0, active: false, pinned: false, status: "complete", title: "Personal Tab", url: "https://personal.example.com/account", favIconUrl: "https://personal.example.com/fav.ico" }],
+      [20, { id: 20, windowId: 1, groupId: 100, index: 1, active: true, pinned: false, status: "complete", title: "Dashboard", url: "https://app.example.com/devices", favIconUrl: "" }],
+      [30, { id: 30, windowId: 1, groupId: 200, index: 2, active: false, pinned: false, status: "complete", title: "Other Chat Tab", url: "https://example.org/", favIconUrl: "" }],
+      [40, { id: 40, windowId: 1, groupId: 300, index: 3, active: false, pinned: false, status: "complete", title: "Draft SidePanel Tab", url: "https://docs.example.com/", favIconUrl: "" }],
+      [50, { id: 50, windowId: 1, groupId: 999, index: 4, active: false, pinned: false, status: "complete", title: "User Manual Group Tab", url: "https://private.example.com/", favIconUrl: "" }],
+    ]);
+
+    const mockGroups = new Map([
+      [100, { id: 100, windowId: 1, title: "Chat A", color: "blue", collapsed: false }],
+      [200, { id: 200, windowId: 1, title: "Chat B", color: "blue", collapsed: false }],
+      [300, { id: 300, windowId: 1, title: "Antigravity", color: "blue", collapsed: false }],
+      [999, { id: 999, windowId: 1, title: "Reading", color: "green", collapsed: false }],
+    ]);
+
+    const storageState = {
+      ag_group_bindings_v3: [
+        { groupId: 100, windowId: 1, conversationId: CONV_A, title: "Chat A", model: "", createdAt: 1 },
+        { groupId: 200, windowId: 1, conversationId: CONV_B, title: "Chat B", model: "", createdAt: 2 },
+        { groupId: 300, windowId: 1, conversationId: "", title: "Antigravity", model: "", createdAt: 3 },
+      ],
+    };
+
+    const sceneCalls = [];
+    let simulateExtensionSubframeBlock = false;
+    let simulateCompositorStall = false;
+    let flipActiveMidScreenshot = false;
+    let panelVisibleInWin1 = false;
+    let nextCreatedTabId = 60;
+
+    const noopListener = () => ({ addListener() {}, removeListener() {} });
+
+    const dbgAttachCalls = [];
+    const dbgEnableOrder = [];
+    let connectListener = null;
+
+    globalThis.chrome = {
+      runtime: {
+        id: "eafjanjkfecnganeedkccdidbpbfojlb",
+        getURL: (p) => `chrome-extension://eafjanjkfecnganeedkccdidbpbfojlb/${p.replace(/^\//, "")}`,
+        onMessage: noopListener(),
+        onConnect: {
+          addListener(fn) {
+            connectListener = fn;
+          },
+          removeListener() {},
+        },
+      },
+      sidePanel: {
+        async setOptions() {},
+        async open() {},
+      },
+      storage: {
+        local: {
+          async get(defaults) {
+            return { ...defaults, ...storageState };
+          },
+          async set(patch) {
+            Object.assign(storageState, patch);
+          },
+        },
+      },
+      tabGroups: {
+        TAB_GROUP_ID_NONE: -1,
+        async get(gid) {
+          const g = mockGroups.get(gid);
+          if (!g) throw new Error("No group");
+          return { ...g };
+        },
+        async query(q = {}) {
+          return [...mockGroups.values()].filter((g) => q.windowId == null || g.windowId === q.windowId);
+        },
+        async update(gid, patch) {
+          const g = mockGroups.get(gid);
+          if (!g) throw new Error("No group");
+          Object.assign(g, patch);
+          return { ...g };
+        },
+        async move(gid) {
+          return mockGroups.get(gid);
+        },
+        onRemoved: noopListener(),
+        onUpdated: noopListener(),
+      },
+      tabs: {
+        async get(tabId) {
+          const t = mockTabs.get(tabId);
+          if (!t) throw new Error(`No tab ${tabId}`);
+          return { ...t };
+        },
+        async query(q = {}) {
+          return [...mockTabs.values()]
+            .filter((t) => {
+              if (q.groupId != null && t.groupId !== q.groupId) return false;
+              if (q.windowId != null && t.windowId !== q.windowId) return false;
+              if (q.active != null && t.active !== q.active) return false;
+              return true;
+            })
+            .map((t) => ({ ...t }));
+        },
+        async update(tabId, patch) {
+          const t = mockTabs.get(tabId);
+          if (!t) throw new Error(`No tab ${tabId}`);
+          if (patch.active) {
+            for (const other of mockTabs.values()) {
+              if (other.windowId === t.windowId) other.active = false;
+            }
+          }
+          Object.assign(t, patch);
+          return { ...t };
+        },
+        async create(props) {
+          const id = nextCreatedTabId++;
+          const winId = props.windowId ?? 1;
+          if (props.active) {
+            for (const other of mockTabs.values()) {
+              if (other.windowId === winId) other.active = false;
+            }
+          }
+          const created = {
+            id,
+            windowId: winId,
+            groupId: -1,
+            index: mockTabs.size,
+            active: Boolean(props.active),
+            pinned: false,
+            status: "complete",
+            title: "New",
+            url: props.url || "about:blank",
+          };
+          mockTabs.set(id, created);
+          return { ...created };
+        },
+        async group({ groupId, tabIds }) {
+          const gid = groupId ?? 400;
+          if (!mockGroups.has(gid)) {
+            mockGroups.set(gid, { id: gid, windowId: 1, title: "Antigravity", color: "blue", collapsed: false });
+          }
+          for (const id of Array.isArray(tabIds) ? tabIds : [tabIds]) {
+            const t = mockTabs.get(id);
+            if (t) t.groupId = gid;
+          }
+          return gid;
+        },
+        async ungroup(tabIds) {
+          for (const id of Array.isArray(tabIds) ? tabIds : [tabIds]) {
+            const t = mockTabs.get(id);
+            if (t) t.groupId = -1;
+          }
+        },
+        async remove(tabId) {
+          mockTabs.delete(tabId);
+        },
+        async reload() {},
+        async duplicate() {
+          throw new Error("Should be blocked before raw duplicate");
+        },
+        async highlight() {},
+        async goBack() {},
+        async goForward() {},
+        async discard() {},
+        async detectLanguage() {
+          return "en";
+        },
+        async getZoom() {
+          return 1;
+        },
+        async setZoom() {},
+        async captureVisibleTab() {
+          if (flipActiveMidScreenshot) {
+            mockTabs.get(20).active = false;
+            mockTabs.get(10).active = true;
+          }
+          return "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/";
+        },
+        async sendMessage(tabId, msg) {
+          sceneCalls.push({ tabId, type: msg.type, params: msg.params });
+          if (msg.type === "AG_CONTENT_PING") {
+            return { ok: true, sceneReady: true, hudReady: true };
+          }
+          if (msg.type === "AG_SCENE_RESOLVE_POINT") {
+            return {
+              ok: true,
+              result: { x: 120, y: 240, width: 80, height: 32, label: "Save", sensitive: false, documentHidden: false },
+            };
+          }
+          return { ok: true, result: { fallback: msg.type } };
+        },
+        onRemoved: noopListener(),
+        onUpdated: noopListener(),
+        onActivated: noopListener(),
+        onCreated: noopListener(),
+      },
+      windows: {
+        async get(wid, opts) {
+          return {
+            id: wid,
+            focused: true,
+            ...(opts?.populate ? { tabs: [...mockTabs.values()].map((t) => ({ ...t })) } : {}),
+          };
+        },
+        async getCurrent(opts) {
+          return this.get(1, opts);
+        },
+        async getLastFocused(opts) {
+          return this.get(1, opts);
+        },
+        async getAll(opts) {
+          return [await this.get(1, opts)];
+        },
+        async update(wid) {
+          return { id: wid, focused: true };
+        },
+      },
+      scripting: {
+        async executeScript(injection) {
+          const frameIds = injection?.target?.frameIds;
+          assert.deepEqual(frameIds, [0], "executeScript must target frameIds:[0] when avoiding third-party extension subframes");
+          return [{ frameId: 0, result: { url: "https://app.example.com/devices", title: "Dashboard", text: "Hello" } }];
+        },
+      },
+      debugger: {
+        async attach(target) {
+          dbgAttachCalls.push(target.tabId);
+        },
+        async detach() {},
+        async sendCommand(_target, method) {
+          dbgEnableOrder.push(method);
+          return {};
+        },
+        onEvent: noopListener(),
+        onDetach: noopListener(),
+      },
+    };
+
+    const fakeSettings = { snapshot: () => ({ autoDetachDebugger: true }) };
+    const urlPolicy = new UrlAccessPolicy();
+    const injector = new ContentScriptInjector(urlPolicy);
+
+    let coordinatorRef = null;
+    const enforcer = installGroupCapabilityMembrane({
+      isRegisteredGroup: (gid) => coordinatorRef.isRegisteredGroupAsync(gid),
+      isKnownGroupSync: (gid) => coordinatorRef.isKnownGroupId(gid),
+      wasFormerMemberTab: (tid) => coordinatorRef.hasKnownMemberTab(tid),
+    });
+
+    const coordinator = new TabGroupCoordinator({
+      settings: fakeSettings,
+      injector,
+      urlPolicy,
+      onChange: () => {},
+      onTabMembershipChanged: () => {},
+    });
+    coordinatorRef = coordinator;
+    injector.setTabAccessGuard((tabId) => coordinator.isTabInAnyGroup(tabId));
+    await coordinator.reconcileAllTabs();
+
+    await expectRejects(() => chrome.tabs.sendMessage(10, { type: "ANY" }), /OUTSIDE_GROUP|MEMBRANE/, "Block personal tab sendMessage");
+    await expectRejects(() => chrome.tabs.duplicate(20), "DUPLICATE_TAB_FORBIDDEN", "Block tabs.duplicate");
+    await expectRejects(() => chrome.tabGroups.update(999, { title: "Pwned" }), /FORBIDDEN|OUTSIDE_GROUP/, "Block foreign group update");
+    await expectRejects(() => chrome.tabs.captureVisibleTab(1, { format: "png" }), /SCREENSHOT|FORBIDDEN|BLOCKED/, "Block raw captureVisibleTab");
+
+    const allWins = await chrome.windows.getAll({ populate: true });
+    const personalTabView = allWins[0].tabs.find((t) => t.id === 10);
+    const groupedTabView = allWins[0].tabs.find((t) => t.id === 20);
+    assert.equal(personalTabView.url, "", "Personal tab URL must be stripped");
+    assert.equal(personalTabView.title, "", "Personal tab title must be stripped");
+    assert.equal(personalTabView.favIconUrl, "", "Personal tab favIconUrl must be stripped");
+    assert.equal(groupedTabView.url, "https://app.example.com/devices");
+
+    await expectRejects(
+      () => enforcer.captureAuthorizedActiveTab(10, { format: "jpeg" }),
+      /OUTSIDE_GROUP|SCREENSHOT|MEMBRANE/,
+      "Reject personal tab screenshot"
+    );
+    flipActiveMidScreenshot = true;
+    await expectRejects(
+      () => enforcer.captureAuthorizedActiveTab(20, { format: "jpeg" }),
+      "CAPTURE_RACE_ABORTED",
+      "Abort screenshot if active tab changes mid-capture"
+    );
+    flipActiveMidScreenshot = false;
+    mockTabs.get(10).active = false;
+    mockTabs.get(20).active = true;
+
+    assert.throws(() => {
+      chrome.debugger.attach = () => {};
+    });
+    assert.throws(() => {
+      chrome.tabs.query = () => {};
+    });
+
+    const realPool = new DebuggerSessionPool({
+      settings: fakeSettings,
+      isBusy: () => false,
+      onChange: () => {},
+      isTabAllowed: (tid) => coordinator.isTabInAnyGroup(tid),
+    });
+    dbgAttachCalls.length = 0;
+    dbgEnableOrder.length = 0;
+    await Promise.all([realPool.ensureAttached(20), realPool.ensureAttached(20), realPool.ensureAttached(20)]);
+    assert.equal(dbgAttachCalls.length, 1);
+    assert.deepEqual(dbgEnableOrder.slice(0, 2), ["Runtime.enable", "Page.enable"]);
+    await realPool.detachAll();
+
+    const fakeDebuggerPool = {
+      attachedTabIds: [20],
+      openDialogs: [],
+      async send(_tabId, method) {
+        if (simulateExtensionSubframeBlock) {
+          throw new Error("Cannot access a chrome-extension:// URL of different extension");
+        }
+        if (simulateCompositorStall && method.startsWith("Input.")) {
+          return new Promise(() => {});
+        }
+        return {};
+      },
+      async ensureAttached() {},
+      scheduleIdleDetach() {},
+      async detach() {},
+      async detachAll() {
+        return [];
+      },
+    };
+
+    const controller = new BrowserActionController({
+      settings: { getSnapshot: () => ({ blockedDomains: [] }) },
+      urlPolicy,
+      injector,
+      tabGroups: coordinator,
+      debuggerPool: fakeDebuggerPool,
+      enforcer,
+      isPanelVisibleInWindow: (winId) => winId === 1 && panelVisibleInWin1,
+      journal: { record() {} },
+      onStateChange: () => {},
+    });
+
+    const anonTabs = await controller.execute("list_tabs", {}, { conversationId: "" });
+    assert.deepEqual(anonTabs.tabs, []);
+    await expectRejects(
+      () => controller.execute("open_tab", { url: "https://example.com" }, { conversationId: "" }),
+      "CALLER_CONVERSATION_UNKNOWN",
+      "Fail-closed open_tab without conversationId"
+    );
+    await expectRejects(
+      () => controller.execute("click", { tabId: 30, ref: "ref_1" }, { conversationId: CONV_A }),
+      "TAB_WRONG_CONVERSATION",
+      "Block cross-conversation tab IDOR"
+    );
+    await expectRejects(
+      () => controller.execute("click", { tabId: 40, ref: "ref_1" }, { conversationId: CONV_A }),
+      "TAB_DRAFT_GROUP_UNBOUND",
+      "Block unbound Side Panel draft tab seizure"
+    );
+
+    simulateExtensionSubframeBlock = true;
+    sceneCalls.length = 0;
+    await controller.execute("click", { tabId: 20, ref: "ref_1" }, { conversationId: CONV_A });
+    assert.ok(sceneCalls.some((c) => c.type === "AG_SCENE_CLICK"));
+
+    sceneCalls.length = 0;
+    const shotRes = await controller.execute("screenshot", { tabId: 20, format: "jpeg" }, { conversationId: CONV_A });
+    assert.equal(shotRes.mimeType, "image/jpeg");
+    simulateExtensionSubframeBlock = false;
+
+    simulateCompositorStall = true;
+    mockTabs.get(20).active = false;
+    sceneCalls.length = 0;
+    const t0 = Date.now();
+    await controller.execute("click", { tabId: 20, x: 600, y: 748 }, { conversationId: CONV_A });
+    assert.ok(Date.now() - t0 < 3500);
+    assert.ok(sceneCalls.some((c) => c.type === "AG_SCENE_CLICK"));
+    simulateCompositorStall = false;
+
+    mockTabs.get(20).active = true;
+    panelVisibleInWin1 = false;
+
+    const bgTab1 = await controller.execute(
+      "open_tab",
+      { url: "https://portal.example.com/home" },
+      { conversationId: CONV_A, conversationTitle: "Chat A" }
+    );
+    assert.equal(bgTab1.active, false);
+    assert.equal(bgTab1.groupId, 100);
+    assert.equal(mockTabs.get(20).active, true);
+
+    panelVisibleInWin1 = true;
+    const bgTab2 = await controller.execute(
+      "open_tab",
+      { url: "https://portal.example.org/", active: true },
+      { conversationId: CONV_A, conversationTitle: "Chat A" }
+    );
+    assert.equal(bgTab2.active, false);
+    assert.equal(mockTabs.get(20).active, true);
+
+    const hudSrc = fs.readFileSync(path.join(REPO_ROOT, "extension/content/hud.js"), "utf8");
+    assert.equal(/mousemove/i.test(hudSrc), false);
+    assert.ok(hudSrc.includes('matches(":hover")'));
+
+    const hub = new SidePanelHub(async () => ({ ok: true }));
+    let msgListener = null;
+    let disconnectListener = null;
+    const closedMessages = [];
+    const fakePort = {
+      name: PANEL_PORT_NAME,
+      sender: {
+        id: "eafjanjkfecnganeedkccdidbpbfojlb",
+        url: "chrome-extension://eafjanjkfecnganeedkccdidbpbfojlb/sidepanel/sidepanel.html?tabId=20&windowId=1",
+      },
+      onMessage: { addListener(fn) { msgListener = fn; } },
+      onDisconnect: { addListener(fn) { disconnectListener = fn; } },
+      postMessage(m) {
+        if (m?.type === "AG_PANEL_CLOSE") closedMessages.push(m);
+      },
+      disconnect() {},
+    };
+    connectListener(fakePort);
+    msgListener({ type: "AG_PANEL_HELLO", windowId: 1, tabId: 20, visible: true });
+    assert.equal(hub.toggleGroupedTabSync(20, 1), "closed");
+    disconnectListener();
+    await new Promise((r) => setTimeout(r, 250));
+    assert.equal(mockTabs.get(20).groupId, 100);
+    assert.equal(coordinator.getBinding(100)?.conversationId, CONV_A);
+
+    const coldCoordinator = new TabGroupCoordinator({
+      settings: fakeSettings,
+      injector,
+      urlPolicy,
+      onChange: () => {},
+      onTabMembershipChanged: () => {},
+    });
+    mockGroups.set(777, { id: 777, windowId: 1, title: "Quarterly Billing ...", color: "blue", collapsed: false });
+    mockTabs.set(77, { id: 77, windowId: 1, groupId: 777, index: 9, active: true, pinned: false, status: "complete", title: "Billing", url: "https://billing.example.com/", favIconUrl: "" });
+    const recoveredBinding = await coldCoordinator.ensureGroupForGestureTab(77, async () => ({
+      conversationId: "cccc1111-2222-3333-4444-555555555555",
+      title: "Quarterly Billing Workflow",
+      model: "gemini-pro",
+    }));
+    assert.equal(recoveredBinding?.conversationId, "cccc1111-2222-3333-4444-555555555555");
+
+    const LIVE_UPGRADED = "dddd1111-2222-3333-4444-555555555555";
+    await coldCoordinator.bindGroupToConversation(777, LIVE_UPGRADED, { model: "gemini-pro" });
+    assert.equal(
+      coldCoordinator.getBoundConversationIds().includes("cccc1111-2222-3333-4444-555555555555"),
+      false
+    );
+    await coldCoordinator.handleConversationDeleted("cccc1111-2222-3333-4444-555555555555");
+    assert.equal(mockTabs.get(77).groupId, 777);
+  }
+
+  console.log("4. Testing McpStdioServer JSON-RPC 2.0 envelope & format parity...");
+  {
+    const written = [];
+    const srv = new McpStdioServer(
+      {
+        async invoke(action, args) {
+          if (action === "screenshot") {
+            return { mimeType: args.format === "png" ? "image/png" : "image/jpeg", dataBase64: "iVBORw0KGgo=" };
+          }
+          return { ok: true };
+        },
+        close() {},
+      },
+      TOOL_DEFINITIONS
+    );
+    srv._writeRpc = (msg) => written.push(msg);
+
+    srv._onStdinChunk(JSON.stringify({ id: 99, method: "ping" }) + "\n");
+    assert.equal(written.at(-1)?.error?.code, -32600);
+
+    written.length = 0;
+    await srv._dispatchRpc({
+      jsonrpc: "2.0",
+      id: 101,
+      method: "tools/call",
+      params: {
+        name: "chrome_screenshot",
+        arguments: { tabId: 20, format: "png", savePath: path.join(os.tmpdir(), "mismatch.jpg") },
+      },
+    });
+    assert.equal(written.at(-1)?.result?.isError, true);
+    assert.match(written.at(-1)?.result?.content?.[0]?.text || "", /does not match savePath/);
+  }
+
+  console.log("ALL_EXTENSION_AND_MCP_SECURITY_TESTS_PASSED");
+  process.exit(0);
+}
+
+runTests().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

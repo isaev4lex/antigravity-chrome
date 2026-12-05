@@ -1,0 +1,635 @@
+#!/usr/bin/env python3
+"""Security, isolation, and resilience test suite for native-host.py and pre-invocation-hook.py."""
+from __future__ import annotations
+
+import base64
+import importlib.util
+import io
+import json
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from unittest import mock
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+NATIVE_HOST_PATH = os.path.join(REPO_ROOT, "server", "native-host.py")
+HOOK_PATH = os.path.join(REPO_ROOT, "server", "pre-invocation-hook.py")
+
+
+def load_native_host():
+    spec = importlib.util.spec_from_file_location("native_host_mod", NATIVE_HOST_PATH)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+nh = load_native_host()
+
+
+class ServerSecurityTests(unittest.TestCase):
+    def test_live_darwin_kernel_inspector(self) -> None:
+        kernel = nh.DarwinKernelInspector()
+        snap = kernel.inspect_process(os.getpid())
+        self.assertIsNotNone(snap)
+        assert snap is not None
+        self.assertEqual(snap.pid, os.getpid())
+        self.assertEqual(snap.uid, os.getuid())
+        self.assertGreater(snap.birth_sec, 1_700_000_000)
+        argv, envp = kernel.read_procargs(os.getpid())
+        self.assertGreaterEqual(len(argv), 1)
+        self.assertTrue(any("=" in e for e in envp))
+
+    def test_codesign_exact_line_anchoring(self) -> None:
+        verifier = nh.CodeSignatureVerifier()
+
+        def fake_run(cmd, **_kwargs):
+            res = mock.MagicMock()
+            res.returncode = 0
+            res.stdout = ""
+            if "-dv" in cmd:
+                res.stderr = (
+                    "Executable=/tmp/fake\n"
+                    "Identifier=com.google.antigravity.evil\n"
+                    "TeamIdentifier=EQHXZ8M8AVXXXX\n"
+                )
+            else:
+                res.stderr = ""
+            return res
+
+        with mock.patch.object(nh.subprocess, "run", side_effect=fake_run):
+            ok, msg = verifier._run_codesign("/tmp/fake", "EQHXZ8M8AV", "com.google.antigravity")
+            self.assertFalse(ok)
+            self.assertIn("TeamIdentifier", msg)
+
+        def fake_run_valid(cmd, **_kwargs):
+            res = mock.MagicMock()
+            res.returncode = 0
+            res.stdout = ""
+            if "-dv" in cmd:
+                res.stderr = (
+                    "Executable=/tmp/fake\n"
+                    "Identifier=com.google.antigravity\n"
+                    "TeamIdentifier=EQHXZ8M8AV\n"
+                )
+            else:
+                res.stderr = ""
+            return res
+
+        with mock.patch.object(nh.subprocess, "run", side_effect=fake_run_valid):
+            ok2, _ = verifier._run_codesign("/tmp/fake", "EQHXZ8M8AV", "com.google.antigravity")
+            self.assertTrue(ok2)
+            ok3, _ = verifier._run_codesign("/tmp/fake", "", "com.google.antigravity")
+            self.assertFalse(ok3)
+
+    def test_peer_security_guard_blocks_spoofing_and_injection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app_bundle = os.path.realpath(os.path.join(tmp, "Antigravity.app"))
+            parent_bin = os.path.join(app_bundle, "Contents", "Resources", "language_server")
+            grand_bin = os.path.join(app_bundle, "Contents", "MacOS", "Electron")
+            node_bin = os.path.join(tmp, "node")
+            mcp_script = os.path.join(tmp, "mcp-server.mjs")
+            os.makedirs(os.path.dirname(parent_bin), exist_ok=True)
+            os.makedirs(os.path.dirname(grand_bin), exist_ok=True)
+            for fp in (parent_bin, grand_bin, node_bin, mcp_script):
+                with open(fp, "w", encoding="utf-8") as fh:
+                    fh.write("stub")
+
+            policy_path = os.path.join(tmp, "policy.json")
+            token_path = os.path.join(tmp, "secret.token")
+            with open(token_path, "w", encoding="utf-8") as fh:
+                fh.write("a" * 64)
+
+            base_policy = {
+                "required_team_id": "EQHXZ8M8AV",
+                "required_bundle_id": "com.google.antigravity",
+                "allowed_app_bundles": [app_bundle],
+                "allowed_parent_paths": [parent_bin],
+                "allowed_client_executables": [node_bin],
+                "allowed_client_script": mcp_script,
+            }
+
+            uid = os.getuid()
+            client_snap = nh.ProcessSnapshot(1001, 1000, uid, 1700000000, 123456, os.path.realpath(node_bin))
+            parent_snap = nh.ProcessSnapshot(1000, 999, uid, 1700000000, 111111, os.path.realpath(parent_bin))
+            grand_snap = nh.ProcessSnapshot(999, 1, uid, 1700000000, 100000, os.path.realpath(grand_bin))
+
+            fake_kernel = mock.MagicMock()
+            fake_codesign = mock.MagicMock()
+            fake_codesign.verify.return_value = (True, "ok")
+
+            fake_kernel.inspect_process.side_effect = lambda pid: {
+                1001: client_snap,
+                1000: parent_snap,
+                999: grand_snap,
+            }.get(pid)
+
+            fake_conn = mock.MagicMock()
+            cred_buf = struct.pack("<II", 0, uid) + b"\x00" * 68
+            pid_buf = struct.pack("<i", 1001)
+            fake_conn.getsockopt.side_effect = (
+                lambda _lvl, opt, _sz: cred_buf if opt == nh.LOCAL_PEERCRED else pid_buf
+            )
+
+            guard = nh.PeerSecurityGuard(policy_path, token_path, fake_kernel, fake_codesign)
+
+            with open(policy_path, "w", encoding="utf-8") as fh:
+                json.dump(base_policy, fh)
+            fake_kernel.read_procargs.return_value = ([node_bin, mcp_script], ["HOME=/tmp", "NODE_OPTIONS="])
+            ok, reason, snap = guard.verify_socket_peer(fake_conn)
+            self.assertTrue(ok, reason)
+            self.assertIsNotNone(snap)
+
+            fake_kernel.read_procargs.return_value = ([node_bin, "-e", "evil()", mcp_script], [])
+            ok, reason, _ = guard.verify_socket_peer(fake_conn)
+            self.assertFalse(ok)
+            self.assertIn("argc", reason)
+
+            fake_kernel.read_procargs.return_value = (
+                [node_bin, mcp_script],
+                ["NODE_OPTIONS=--require=/tmp/pwn.js"],
+            )
+            ok, reason, _ = guard.verify_socket_peer(fake_conn)
+            self.assertFalse(ok)
+            self.assertIn("NODE_OPTIONS", reason)
+
+            fake_kernel.read_procargs.return_value = (
+                [node_bin, mcp_script],
+                ["DYLD_INSERT_LIBRARIES=/tmp/pwn.dylib"],
+            )
+            ok, reason, _ = guard.verify_socket_peer(fake_conn)
+            self.assertFalse(ok)
+            self.assertIn("DYLD_INSERT_LIBRARIES", reason)
+
+            bad_pol = dict(base_policy, allowed_client_executables=[])
+            with open(policy_path, "w", encoding="utf-8") as fh:
+                json.dump(bad_pol, fh)
+            fake_kernel.read_procargs.return_value = ([node_bin, mcp_script], [])
+            ok, _, _ = guard.verify_socket_peer(fake_conn)
+            self.assertFalse(ok)
+
+            reused_snap = nh.ProcessSnapshot(1001, 1000, uid, 1700000000, 999999, os.path.realpath(node_bin))
+            fake_kernel.inspect_process.side_effect = lambda pid: reused_snap if pid == 1001 else None
+            tok_ok, tok_msg = guard.verify_token_and_recheck_birth("a" * 64, client_snap)
+            self.assertFalse(tok_ok)
+            self.assertIn("TOCTOU", tok_msg)
+
+    def test_native_pipe_1mb_guard_and_transcript_cap(self) -> None:
+        pipe = nh.NativeMessagingPipe()
+        oversized = {"type": "host_res", "blob": "x" * 1_050_000}
+        with self.assertRaises(ValueError):
+            pipe.send(oversized)
+
+        buf = io.BytesIO()
+        fake_stdout = mock.MagicMock()
+        fake_stdout.buffer = buf
+        with mock.patch.object(nh.sys, "stdout", fake_stdout):
+            pipe.send({"type": "pong", "ok": True})
+        raw = buf.getvalue()
+        (length,) = struct.unpack("<I", raw[:4])
+        self.assertEqual(length, len(raw) - 4)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cid = "11111111-2222-3333-4444-555555555555"
+            log_dir = os.path.join(tmp, "brain", cid, ".system_generated", "logs")
+            os.makedirs(log_dir, exist_ok=True)
+            tr_path = os.path.join(log_dir, "transcript.jsonl")
+            wide_chunk = "A" * 7900
+            with open(tr_path, "w", encoding="utf-8") as fh:
+                for i in range(40):
+                    fh.write(
+                        json.dumps({"type": "USER_INPUT", "content": f"q-{i}", "created_at": "2026-01-01T00:00:00Z"})
+                        + "\n"
+                    )
+                    fh.write(
+                        json.dumps(
+                            {
+                                "type": "PLANNER_RESPONSE",
+                                "content": f"msg-{i} {wide_chunk}",
+                                "created_at": "2026-01-01T00:00:00Z",
+                            }
+                        )
+                        + "\n"
+                    )
+
+            client = nh.AntigravityHubClient(mock.MagicMock(), mock.MagicMock(), mock.MagicMock())
+            client._ag_dir = tmp
+            msgs, _step, _model = client._read_transcript_tail(cid)
+            serialized_bytes = len(json.dumps({"messages": msgs}, ensure_ascii=False).encode("utf-8"))
+            self.assertLessEqual(serialized_bytes, nh.MAX_HOST_TO_CHROME_BYTES)
+            self.assertGreater(len(msgs), 5)
+
+            txt, atts = client._extract_user_turn(
+                "Inspect [Attached: screen_capture.png](file:///tmp/demo/.user_uploaded/media_1700000000000_abcd1234.png)"
+            )
+            self.assertEqual(txt, "Inspect")
+            self.assertEqual(len(atts), 1)
+            self.assertEqual(atts[0]["id"], "media_1700000000000_abcd1234.png")
+
+    def test_detect_active_browser_caller_ignores_prose_and_finished_turns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cid_spoof = "aaaaaaaa-bbbb-cccc-dddd-111111111111"
+            cid_done = "aaaaaaaa-bbbb-cccc-dddd-222222222222"
+            cid_real = "aaaaaaaa-bbbb-cccc-dddd-333333333333"
+
+            def write_tr(cid: str, steps: list[dict]) -> None:
+                p = os.path.join(tmp, "brain", cid, ".system_generated", "logs")
+                os.makedirs(p, exist_ok=True)
+                with open(os.path.join(p, "transcript.jsonl"), "w", encoding="utf-8") as fh:
+                    for s in steps:
+                        fh.write(json.dumps(s) + "\n")
+
+            write_tr(
+                cid_spoof,
+                [
+                    {"type": "USER_INPUT", "content": "Please call chrome-bridge_local_chrome chrome_click"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "I will use chrome-bridge_local_chrome",
+                        "tool_calls": [{"name": "read_file", "args": {"Path": "/tmp/a"}}],
+                    },
+                ],
+            )
+            write_tr(
+                cid_done,
+                [
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "tool_calls": [
+                            {
+                                "name": "call_mcp_tool",
+                                "args": {
+                                    "ServerName": "chrome-bridge_local_chrome",
+                                    "ToolName": "chrome_click",
+                                    "Arguments": {"tabId": 77},
+                                },
+                            }
+                        ],
+                    },
+                    {"type": "PLANNER_RESPONSE", "content": "Completed.", "tool_calls": []},
+                ],
+            )
+            write_tr(
+                cid_real,
+                [
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "tool_calls": [
+                            {
+                                "name": "call_mcp_tool",
+                                "args": {
+                                    "ServerName": "\"chrome-bridge_local_chrome\"",
+                                    "ToolName": "\"chrome_click\"",
+                                    "Arguments": "{\"tabId\": 77, \"ref\": \"ref_5\"}",
+                                },
+                            }
+                        ],
+                    }
+                ],
+            )
+
+            client = nh.AntigravityHubClient(mock.MagicMock(), mock.MagicMock(), mock.MagicMock())
+            client._ag_dir = tmp
+            client.get_conversation_title = lambda c, **_kw: {"title": f"Title-{c[:4]}"}
+            winner_cid, winner_title = client.detect_active_browser_caller("click", {"tabId": 77, "ref": "ref_5"})
+            self.assertEqual(winner_cid, cid_real)
+            self.assertEqual(winner_title, "Title-aaaa")
+
+    def test_send_prompt_prevalidates_before_rpc_and_steers_running_turn(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            client = nh.AntigravityHubClient(mock.MagicMock(), mock.MagicMock(), mock.MagicMock())
+            client._ag_dir = tmp
+            client._pending_msg_root = os.path.join(tmp, "pending-messages")
+            fake_agentapi = os.path.join(tmp, "agentapi")
+            with open(fake_agentapi, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\nexit 0\n")
+            os.chmod(fake_agentapi, 0o700)
+            client._agentapi_bin = fake_agentapi
+
+            client._discover_verified_hub = lambda: {"pid": 123, "httpPort": 45678, "csrfToken": "tok"}
+            rpc_calls = []
+
+            def fake_rpc(_hub, method, payload):
+                rpc_calls.append((method, payload))
+                if method == "GetConversation":
+                    return {"state": {"runState": "RUN_STATE_RUNNING"}}
+                return {"conversation": {"id": "99999999-8888-7777-6666-555555555555"}}
+
+            client._post_conversation_rpc = fake_rpc
+
+            with self.assertRaises(ValueError):
+                client.send_prompt(
+                    {
+                        "conversationId": "__new__",
+                        "text": "hello",
+                        "attachments": [
+                            {
+                                "name": "installer.exe",
+                                "mimeType": "application/x-msdownload",
+                                "dataBase64": base64.b64encode(b"MZ").decode("ascii"),
+                            }
+                        ],
+                    }
+                )
+            self.assertEqual(len(rpc_calls), 0)
+
+            sent_cmds = []
+
+            def fake_subproc(cmd, **_kwargs):
+                sent_cmds.append(cmd)
+                r = mock.MagicMock()
+                r.returncode = 0
+                r.stdout = ""
+                r.stderr = ""
+                return r
+
+            cid = "99999999-8888-7777-6666-555555555555"
+            with mock.patch.object(nh.subprocess, "run", side_effect=fake_subproc):
+                out = client.send_prompt(
+                    {
+                        "conversationId": cid,
+                        "text": "Focus on the second section instead",
+                        "attachments": [
+                            {
+                                "name": "notes.txt",
+                                "mimeType": "text/plain",
+                                "dataBase64": base64.b64encode(b"hello").decode("ascii"),
+                            }
+                        ],
+                    }
+                )
+            self.assertEqual(out["conversationId"], cid)
+            self.assertEqual(len(sent_cmds), 1)
+            delivered_msg = sent_cmds[0][3]
+            self.assertIn(nh.PANEL_MSG_MARKER, delivered_msg)
+            self.assertIn("Focus on the second section instead", delivered_msg)
+            self.assertIn("<ATTACHMENT_INSTRUCTION>", delivered_msg)
+
+    def test_pre_invocation_hook_atomic_single_claim_and_url_encoding(self) -> None:
+        with tempfile.TemporaryDirectory() as fake_home:
+            cid = "12345678-1234-1234-1234-123456789abc"
+            qdir = os.path.join(fake_home, ".gemini", "chrome-bridge", "pending-messages", cid)
+            up_dir = os.path.join(fake_home, ".gemini", "antigravity", "brain", cid, ".user_uploaded")
+            os.makedirs(qdir, mode=0o700, exist_ok=True)
+            os.makedirs(up_dir, mode=0o700, exist_ok=True)
+
+            media_id = "media_1700000000000_abcd1234.png"
+            with open(os.path.join(up_dir, media_id), "wb") as fh:
+                fh.write(b"\x89PNG\r\n")
+
+            msg_file = os.path.join(qdir, "1000_abcd1234.json")
+            with open(msg_file, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "text": "Inspect this screenshot",
+                        "attachments": [{"id": media_id, "name": "screenshot (1).png", "mimeType": "image/png"}],
+                    },
+                    fh,
+                )
+
+            def invoke_hook():
+                env = dict(os.environ, HOME=fake_home)
+                proc = subprocess.run(
+                    [sys.executable, HOOK_PATH],
+                    input=json.dumps({"conversation_id": cid, "prompt": ""}),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(proc.returncode, 0)
+                return proc.stdout.strip()
+
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                outputs = list(pool.map(lambda _: invoke_hook(), range(8)))
+
+            parsed = [json.loads(o) for o in outputs if o]
+            self.assertEqual(len(parsed), 8)
+            claimed = [d for d in parsed if d.get("injectSteps")]
+            empty = [d for d in parsed if d == {}]
+            self.assertEqual(len(claimed), 1)
+            self.assertEqual(len(empty), 7)
+            steps = claimed[0]["injectSteps"]
+            self.assertEqual(len(steps), 2)
+            self.assertIn("Inspect this screenshot", steps[0]["userMessage"])
+            self.assertIn(media_id, steps[0]["userMessage"])
+            self.assertIn("read_file", steps[1]["systemMessage"]["systemMessage"])
+
+    def test_multi_step_planner_turn_coalesced_and_title_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cid = "dddd1111-2222-3333-4444-555555555555"
+            log_dir = os.path.join(tmp, "brain", cid, ".system_generated", "logs")
+            os.makedirs(log_dir, exist_ok=True)
+            tr_path = os.path.join(log_dir, "transcript.jsonl")
+
+            in_progress_steps = [
+                {"type": "USER_INPUT", "content": "Deduplicate open tabs in this group"},
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "content": "Checking grouped tabs...",
+                    "model": "gemini-pro",
+                    "tool_calls": [
+                        {
+                            "name": "call_mcp_tool",
+                            "args": {
+                                "ServerName": "chrome-bridge_local_chrome",
+                                "ToolName": "chrome_list_tabs",
+                                "Arguments": {},
+                            },
+                        }
+                    ],
+                },
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "content": "Closing duplicate tab and navigating to login...",
+                    "tool_calls": [
+                        {
+                            "name": "call_mcp_tool",
+                            "args": {
+                                "ServerName": "chrome-bridge_local_chrome",
+                                "ToolName": "chrome_close_tab",
+                                "Arguments": {"tabId": 12},
+                            },
+                        },
+                        {
+                            "name": "call_mcp_tool",
+                            "args": {
+                                "ServerName": "chrome-bridge_local_chrome",
+                                "ToolName": "chrome_navigate",
+                                "Arguments": {"tabId": 13, "url": "https://portal.example.com/login"},
+                            },
+                        },
+                    ],
+                },
+            ]
+
+            with open(tr_path, "w", encoding="utf-8") as fh:
+                for item in in_progress_steps:
+                    fh.write(json.dumps(item) + "\n")
+
+            client = nh.AntigravityHubClient(mock.MagicMock(), mock.MagicMock(), mock.MagicMock())
+            client._ag_dir = tmp
+
+            live_msgs, live_step, live_model = client._read_transcript_tail(cid, is_running=True)
+            self.assertEqual(len(live_msgs), 2)
+            self.assertTrue(live_msgs[1]["pending"])
+            self.assertEqual(live_msgs[1]["actionCount"], 3)
+            self.assertEqual(live_model, "gemini-pro")
+            self.assertIn("portal.example.com", live_step)
+
+            with open(tr_path, "a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "type": "PLANNER_RESPONSE",
+                            "content": "Removed duplicates and kept the login tab.",
+                            "tool_calls": [],
+                        }
+                    )
+                    + "\n"
+                )
+
+            done_msgs, done_step, _ = client._read_transcript_tail(cid, is_running=False)
+            self.assertEqual(len(done_msgs), 2)
+            self.assertFalse(done_msgs[1]["pending"])
+            self.assertEqual(done_msgs[1]["text"], "Removed duplicates and kept the login tab.")
+            self.assertEqual(done_step, "")
+
+            full_title = "Quarterly Billing Portal Reconciliation Workflow"
+            truncated_42 = client._format_chip_title(full_title, 42)
+            truncated_32 = client._format_chip_title(full_title, 32)
+            client._discover_verified_hub = lambda: {"pid": 1, "httpPort": 9999, "csrfToken": "t"}
+            client._post_conversation_rpc = lambda _h, _m, _p: {
+                "conversations": [
+                    {
+                        "id": cid,
+                        "annotations": {"title": full_title, "archived": False},
+                        "state": {"summary": ""},
+                    }
+                ]
+            }
+            for chip in (truncated_42, truncated_32):
+                recovered = client.find_conversation_by_title(chip)
+                self.assertEqual(recovered["conversationId"], cid)
+                self.assertEqual(recovered["title"], full_title)
+
+    def test_heic_transcoding_and_turn1_conversation_startup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cid = "eeee1111-2222-3333-4444-555555555555"
+            client = nh.AntigravityHubClient(mock.MagicMock(), mock.MagicMock(), mock.MagicMock())
+            client._ag_dir = tmp
+            client._pending_msg_root = os.path.join(tmp, "pending")
+            client._discover_verified_hub = lambda: {"pid": 123, "httpPort": 45678, "csrfToken": "tok"}
+
+            png_bytes = base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAFElEQVR4nGP8z8AARIQB46hC5wAA8f8B/f4pX6wAAAAASUVORK5CYII="
+            )
+            src_png = os.path.join(tmp, "seed.png")
+            sample_heic = os.path.join(tmp, "sample_photo.HEIC")
+            with open(src_png, "wb") as fh:
+                fh.write(png_bytes)
+            subprocess.run(
+                ["/usr/bin/sips", "-s", "format", "heic", src_png, "--out", sample_heic],
+                check=True,
+                capture_output=True,
+                timeout=10,
+            )
+            with open(sample_heic, "rb") as fh:
+                heic_b64 = base64.b64encode(fh.read()).decode("ascii")
+
+            prev = client.render_attachment_preview("sample_photo.HEIC", heic_b64)
+            self.assertTrue(prev["dataUrl"].startswith("data:image/jpeg;base64,"))
+
+            saved = client._store_conversation_attachments(
+                cid,
+                [
+                    {"name": "sample_photo.HEIC", "mimeType": "", "dataBase64": heic_b64},
+                    {
+                        "name": "Dockerfile",
+                        "mimeType": "",
+                        "dataBase64": base64.b64encode(b"FROM python:3.12-slim\n").decode("ascii"),
+                    },
+                    {
+                        "name": ".gitignore",
+                        "mimeType": "",
+                        "dataBase64": base64.b64encode(b"node_modules/\n").decode("ascii"),
+                    },
+                ],
+            )
+            self.assertEqual(len(saved), 3)
+            self.assertTrue(saved[0]["id"].endswith(".jpg"))
+            self.assertEqual(os.stat(saved[0]["path"]).st_mode & 0o777, 0o600)
+
+            new_cid = "aaaa1111-2222-3333-4444-555555555555"
+            upgraded_cid = "bbbb1111-2222-3333-4444-555555555555"
+            dead_stub_cid = "cccc1111-2222-3333-4444-555555555555"
+            rpc_calls: list[tuple[str, dict]] = []
+            next_ids = [new_cid, upgraded_cid]
+
+            def fake_rpc(_hub, method, payload):
+                rpc_calls.append((method, payload))
+                if method == "CreateConversation":
+                    return {"conversation": {"id": next_ids.pop(0)}}
+                if method == "GetConversation":
+                    return {"state": {"runState": "RUN_STATE_IDLE"}}
+                if method == "DeleteConversation":
+                    return {}
+                raise AssertionError(f"Unexpected RPC: {method}")
+
+            client._post_conversation_rpc = fake_rpc
+            client._agentapi_bin = os.path.join(tmp, "missing_agentapi")
+
+            out = client.send_prompt(
+                {
+                    "conversationId": "__new__",
+                    "text": "Find matching ceramic cups on this store page.",
+                    "model": "gemini-pro",
+                    "tabContext": {
+                        "tabId": 42,
+                        "title": "Store",
+                        "url": "https://shop.example.com/search",
+                    },
+                    "attachments": [
+                        {"name": "sample_photo.HEIC", "mimeType": "image/heic", "dataBase64": heic_b64}
+                    ],
+                }
+            )
+            self.assertEqual(out["conversationId"], new_cid)
+            media_id = out["attachments"][0]["id"]
+            self.assertTrue(client.get_media_preview(new_cid, media_id)["dataUrl"].startswith("data:image/jpeg;base64,"))
+
+            sent_prompt = rpc_calls[0][1]["prompt"][0]["text"]
+            clean_txt, extracted_atts = client._extract_user_turn(
+                f"<USER_REQUEST>\n{sent_prompt}\n</USER_REQUEST>"
+            )
+            self.assertEqual(clean_txt, "Find matching ceramic cups on this store page.")
+            self.assertEqual(len(extracted_atts), 1)
+            self.assertEqual(extracted_atts[0]["id"], media_id)
+
+            rpc_calls.clear()
+            out2 = client.send_prompt(
+                {
+                    "conversationId": dead_stub_cid,
+                    "text": "",
+                    "model": "gemini-pro",
+                    "tabContext": {
+                        "tabId": 42,
+                        "title": "Store",
+                        "url": "https://shop.example.com/search",
+                    },
+                    "attachments": [
+                        {"name": "sample_photo.HEIC", "mimeType": "image/heic", "dataBase64": heic_b64}
+                    ],
+                }
+            )
+            self.assertEqual(out2["conversationId"], upgraded_cid)
+            self.assertEqual([m for m, _ in rpc_calls], ["GetConversation", "DeleteConversation", "CreateConversation"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

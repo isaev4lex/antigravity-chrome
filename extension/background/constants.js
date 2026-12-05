@@ -1,0 +1,67 @@
+/**
+ * @fileoverview Immutable runtime constants, limits, and protocol message identifiers
+ * for the Antigravity Chrome extension.
+ * @license Apache-2.0
+ */
+
+export const EXTENSION_VERSION = "3.5.0";
+export const NATIVE_HOST_ID = "com.local.chromebridge";
+export const KEEPALIVE_ALARM_NAME = "ag_native_keepalive";
+
+export const TAB_GROUP_DEFAULTS = Object.freeze({
+  INITIAL_TITLE: "Antigravity",
+  FALLBACK_TITLE: "Antigravity",
+  COLOR: "blue",
+  MAX_TITLE_LENGTH: 42,
+});
+
+export const LIMITS = Object.freeze({
+  IDLE_DEBUGGER_DETACH_MS: 6000,
+  IDLE_HUD_DECAY_MS: 18_000,
+  MAX_ACTIVITY_ENTRIES: 80,
+  MAX_CONSOLE_ENTRIES_PER_TAB: 120,
+  MAX_SCREENSHOT_BASE64_CHARS: 10_000_000,
+  DEFAULT_NAVIGATION_TIMEOUT_MS: 20_000,
+  MAX_WAIT_TIMEOUT_MS: 30_000,
+  MIN_RECONNECT_MS: 1000,
+  MAX_RECONNECT_MS: 12_000,
+});
+
+export const PANEL_PORT_NAME = "ag-sidepanel-v2";
+
+export const MSG = Object.freeze({
+  // Background -> Content (Scene Graph & DOM Fallbacks)
+  CONTENT_PING: "AG_CONTENT_PING",
+  CONTENT_TEARDOWN: "AG_CONTENT_TEARDOWN",
+  SCENE_SNAPSHOT: "AG_SCENE_SNAPSHOT",
+  SCENE_QUERY: "AG_SCENE_QUERY",
+  SCENE_RESOLVE_POINT: "AG_SCENE_RESOLVE_POINT",
+  SCENE_SELECT_OPTION: "AG_SCENE_SELECT_OPTION",
+  SCENE_WAIT_FOR: "AG_SCENE_WAIT_FOR",
+  SCENE_SCROLL: "AG_SCENE_SCROLL",
+  SCENE_GET_SELECTION: "AG_SCENE_GET_SELECTION",
+  SCENE_PREPARE_TYPE: "AG_SCENE_PREPARE_TYPE",
+  SCENE_CLICK: "AG_SCENE_CLICK",
+  SCENE_TYPE: "AG_SCENE_TYPE",
+  SCENE_PRESS_KEY: "AG_SCENE_PRESS_KEY",
+  SCENE_DRAG: "AG_SCENE_DRAG",
+
+  // Background -> Content (HUD)
+  HUD_SET_ACTIVE: "AG_HUD_SET_ACTIVE",
+  HUD_FLY_POINTER: "AG_HUD_FLY_POINTER",
+  HUD_DRAG_POINTER: "AG_HUD_DRAG_POINTER",
+  HUD_SET_IDLE: "AG_HUD_SET_IDLE",
+  HUD_SET_CLOAK: "AG_HUD_SET_CLOAK",
+
+  // Content -> Background (User actions on HUD)
+  USER_STOP_ALL: "AG_USER_STOP_ALL",
+  USER_OPEN_PANEL: "AG_USER_OPEN_PANEL",
+
+  // Side Panel <-> Background
+  PANEL_HELLO: "AG_PANEL_HELLO",
+  PANEL_VISIBILITY: "AG_PANEL_VISIBILITY",
+  PANEL_STATE: "AG_PANEL_STATE",
+  PANEL_CLOSE: "AG_PANEL_CLOSE",
+  PANEL_FOCUS: "AG_PANEL_FOCUS",
+  PANEL_COMMAND: "AG_PANEL_COMMAND",
+});

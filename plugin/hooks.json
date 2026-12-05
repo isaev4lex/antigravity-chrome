@@ -1,0 +1,11 @@
+{
+  "chrome-sidepanel-user-message": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 \"${HOME}/.gemini/config/plugins/chrome-bridge/server/pre-invocation-hook.py\"",
+        "timeout": 5
+      }
+    ]
+  }
+}

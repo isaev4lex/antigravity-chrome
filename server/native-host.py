@@ -1,0 +1,3033 @@
+#!/usr/bin/env python3
+"""
+Antigravity Chrome Native Messaging Host, Kernel-Verified Unix RPC Broker,
+and Local Antigravity Conversation Bridge (v3.5.0).
+
+Security Architecture (OWASP Top 10 Hardened):
+- Zero TCP listeners: Binds only an atomic 0600 Unix domain socket under umask(0177).
+- Origin-locked Chrome pipe: Native Messaging manifest restricts allowed_origins to one extension ID.
+- XNU Kernel Peer Verification (zero /bin/ps subprocesses, PID-reuse TOCTOU-immune):
+  1. getsockopt(SOL_LOCAL, LOCAL_PEERCRED) + getsockopt(SOL_LOCAL, LOCAL_PEERPID).
+  2. libSystem proc_pidinfo(PROC_PIDTBSDINFO) verifies UID, PPID, and microsecond birth timestamp.
+  3. libSystem proc_pidpath + sysctl(CTL_KERN, KERN_PROCARGS2) verifies exact client executable
+     and exact null-delimited script argument.
+  4. Parent & grandparent ancestry verified inside signed Antigravity.app via codesign (EQHXZ8M8AV).
+  5. Constant-time 256-bit token auth (hmac.compare_digest) + post-auth birth-timestamp re-check.
+- Verified Antigravity Hub Client:
+  - Connects to local ConversationService / agentapi ONLY after verifying the daemon PID in
+    ~/.gemini/antigravity/daemon/hub_*.json belongs to the signed Antigravity language_server.
+  - Dynamically discovers real Antigravity models via the official `agy models` CLI.
+  - Queues follow-up Side Panel prompts atomically (0700/0600) for the PreInvocation hook so
+    Antigravity Desktop renders genuine USER_INPUT turns.
+
+License: Apache-2.0
+"""
+from __future__ import annotations
+
+import base64
+import ctypes
+import ctypes.util
+import fcntl
+import glob
+import hmac
+import json
+import mimetypes
+import os
+import re
+import secrets
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from typing import Any
+
+SOL_LOCAL = 0
+LOCAL_PEERCRED = 1
+LOCAL_PEERPID = 2
+CTL_KERN = 1
+KERN_PROCARGS2 = 49
+PROC_PIDTBSDINFO = 3
+PROC_PIDPATHINFO_MAXSIZE = 4096
+
+MAX_SOCKET_LINE_BYTES = 16 * 1024 * 1024
+MAX_CHROME_FRAME_BYTES = 64 * 1024 * 1024
+MAX_HOST_TO_CHROME_BYTES = 980_000
+MAX_TRANSCRIPT_TAIL_BYTES = 550_000
+MAX_CONCURRENT_CLIENTS = 16
+MAX_INFLIGHT_PER_CLIENT = 32
+AUDIT_LOG_MAX_BYTES = 2 * 1024 * 1024
+MODELS_CACHE_TTL_SECONDS = 30.0
+MODELS_BG_REFRESH_SECONDS = 10.0
+HUB_CACHE_TTL_SECONDS = 10.0
+
+MAX_ATTACHMENTS_PER_PROMPT = 8
+MAX_SINGLE_ATTACHMENT_BYTES = 25 * 1024 * 1024
+MAX_TOTAL_ATTACHMENTS_BYTES = 35 * 1024 * 1024
+MAX_NATIVE_PREVIEW_RAW_BYTES = 550 * 1024
+
+BLOCKED_EXECUTABLE_EXTS: set[str] = {
+    ".exe", ".dll", ".msi", ".msp", ".bat", ".cmd", ".com", ".scr", ".vbs", ".ps1",
+    ".app", ".dmg", ".pkg", ".mpkg", ".iso", ".dylib", ".so", ".ko", ".sys", ".elf",
+    ".deb", ".rpm", ".apk", ".ipa",
+}
+
+UNIVERSAL_WEB_IMAGE_EXTS: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".jpe": "image/jpeg",
+    ".jfif": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+
+SIPS_TRANSCODE_IMAGE_EXTS: set[str] = {
+    ".heic", ".heics", ".heif", ".hif", ".avif", ".avci", ".jxl",
+    ".tif", ".tiff", ".bmp", ".dib", ".ico", ".cur", ".icns",
+    ".jp2", ".j2k", ".psd", ".tga", ".exr", ".pbm", ".dds", ".dcm",
+    ".dng", ".cr2", ".cr3", ".crw", ".nef", ".nrw", ".arw", ".srf", ".sr2",
+    ".orf", ".rw2", ".raf", ".pef", ".srw", ".raw", ".rwl", ".3fr", ".iiq",
+}
+
+PREVIEWABLE_IMAGE_EXTS: set[str] = set(UNIVERSAL_WEB_IMAGE_EXTS.keys()) | SIPS_TRANSCODE_IMAGE_EXTS
+
+KNOWN_MIME_BY_EXT: dict[str, str] = {
+    **UNIVERSAL_WEB_IMAGE_EXTS,
+    ".svg": "image/svg+xml",
+    ".heic": "image/heic",
+    ".heif": "image/heif",
+    ".avif": "image/avif",
+    ".jxl": "image/jxl",
+    ".tif": "image/tiff",
+    ".tiff": "image/tiff",
+    ".bmp": "image/bmp",
+    ".pdf": "application/pdf",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".doc": "application/msword",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".xls": "application/vnd.ms-excel",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".rtf": "application/rtf",
+    ".odt": "application/vnd.oasis.opendocument.text",
+    ".ods": "application/vnd.oasis.opendocument.spreadsheet",
+    ".zip": "application/zip",
+    ".gz": "application/gzip",
+    ".tgz": "application/gzip",
+    ".tar": "application/x-tar",
+    ".7z": "application/x-7z-compressed",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".ogg": "audio/ogg",
+    ".oga": "audio/ogg",
+    ".opus": "audio/opus",
+    ".flac": "audio/flac",
+    ".aiff": "audio/aiff",
+    ".aif": "audio/aiff",
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+    ".mkv": "video/x-matroska",
+    ".avi": "video/x-msvideo",
+    ".3gp": "video/3gpp",
+    ".ics": "text/calendar",
+    ".vcf": "text/vcard",
+    ".eml": "message/rfc822",
+    ".har": "application/json",
+    ".jsonl": "application/jsonl",
+}
+
+MIME_TO_DEFAULT_EXT: dict[str, str] = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "image/heic": ".heic",
+    "image/heif": ".heif",
+    "image/avif": ".avif",
+    "image/jxl": ".jxl",
+    "image/tiff": ".tiff",
+    "image/bmp": ".bmp",
+    "image/svg+xml": ".svg",
+    "application/pdf": ".pdf",
+    "text/plain": ".txt",
+    "text/markdown": ".md",
+    "text/csv": ".csv",
+    "application/json": ".json",
+    "audio/mpeg": ".mp3",
+    "audio/wav": ".wav",
+    "audio/mp4": ".m4a",
+    "audio/x-m4a": ".m4a",
+    "audio/aac": ".aac",
+    "audio/ogg": ".ogg",
+    "audio/opus": ".opus",
+    "audio/flac": ".flac",
+    "video/mp4": ".mp4",
+    "video/webm": ".webm",
+    "video/quicktime": ".mov",
+}
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+MODEL_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{1,80}$")
+SAFE_EXT_RE = re.compile(r"^\.[a-z0-9]{1,16}$")
+MEDIA_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.[A-Za-z0-9]{1,16}$")
+ATTACHED_LINK_RE = re.compile(r"\[Attached:\s*([^\]]+)\]\(file://(/[^)\s]+)\)")
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+PANEL_MSG_MARKER = "[CHROME_SIDE_PANEL_USER_MESSAGE]"
+
+
+class _ProcBsdInfo(ctypes.Structure):
+    """macOS XNU struct proc_bsdinfo (<sys/proc_info.h>, 136 bytes on arm64/x86_64)."""
+
+    _fields_ = [
+        ("pbi_flags", ctypes.c_uint32),
+        ("pbi_status", ctypes.c_uint32),
+        ("pbi_xstatus", ctypes.c_uint32),
+        ("pbi_pid", ctypes.c_uint32),
+        ("pbi_ppid", ctypes.c_uint32),
+        ("pbi_uid", ctypes.c_uint32),
+        ("pbi_gid", ctypes.c_uint32),
+        ("pbi_ruid", ctypes.c_uint32),
+        ("pbi_rgid", ctypes.c_uint32),
+        ("pbi_svuid", ctypes.c_uint32),
+        ("pbi_svgid", ctypes.c_uint32),
+        ("rfu_1", ctypes.c_uint32),
+        ("pbi_comm", ctypes.c_char * 16),
+        ("pbi_name", ctypes.c_char * 32),
+        ("pbi_nfiles", ctypes.c_uint32),
+        ("pbi_pgid", ctypes.c_uint32),
+        ("pbi_pjobc", ctypes.c_uint32),
+        ("e_tdev", ctypes.c_uint32),
+        ("e_tpgid", ctypes.c_uint32),
+        ("pbi_nice", ctypes.c_int32),
+        ("pbi_start_tvsec", ctypes.c_uint64),
+        ("pbi_start_tvusec", ctypes.c_uint64),
+    ]
+
+
+@dataclass(frozen=True)
+class ProcessSnapshot:
+    pid: int
+    ppid: int
+    uid: int
+    birth_sec: int
+    birth_usec: int
+    executable: str
+
+
+class RotatingAuditLogger:
+    """Thread-safe 0600 audit logger with size-bounded single-backup rotation."""
+
+    def __init__(self, log_path: str, max_bytes: int = AUDIT_LOG_MAX_BYTES) -> None:
+        self._path = log_path
+        self._backup_path = f"{log_path}.1"
+        self._max_bytes = max_bytes
+        self._lock = threading.Lock()
+
+    def write(self, message: str) -> None:
+        timestamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        record = f"{timestamp} [pid:{os.getpid()}] {message}\n"
+        with self._lock:
+            try:
+                self._rotate_if_needed()
+                fd = os.open(self._path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                with os.fdopen(fd, "a", encoding="utf-8") as handle:
+                    handle.write(record)
+            except OSError:
+                pass
+
+    def _rotate_if_needed(self) -> None:
+        try:
+            st = os.stat(self._path)
+            if st.st_size >= self._max_bytes:
+                os.replace(self._path, self._backup_path)
+                os.chmod(self._backup_path, 0o600)
+        except OSError:
+            pass
+
+
+class DarwinKernelInspector:
+    """Queries macOS XNU kernel process tables directly via libSystem.B.dylib."""
+
+    def __init__(self) -> None:
+        lib_name = ctypes.util.find_library("System") or "/usr/lib/libSystem.B.dylib"
+        self._libc = ctypes.CDLL(lib_name)
+
+        self._libc.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        self._libc.proc_pidpath.restype = ctypes.c_int
+
+        self._libc.proc_pidinfo.argtypes = [
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+            ctypes.c_int,
+        ]
+        self._libc.proc_pidinfo.restype = ctypes.c_int
+
+        self._libc.sysctl.argtypes = [
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.c_uint,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+        ]
+        self._libc.sysctl.restype = ctypes.c_int
+
+    def pid_path(self, pid: int) -> str:
+        buf = ctypes.create_string_buffer(PROC_PIDPATHINFO_MAXSIZE)
+        rc = self._libc.proc_pidpath(int(pid), buf, PROC_PIDPATHINFO_MAXSIZE)
+        if rc <= 0:
+            return ""
+        return os.path.realpath(buf.value.decode("utf-8", errors="replace"))
+
+    def inspect_process(self, pid: int) -> ProcessSnapshot | None:
+        info = _ProcBsdInfo()
+        expected_size = ctypes.sizeof(info)
+        rc = self._libc.proc_pidinfo(
+            int(pid),
+            PROC_PIDTBSDINFO,
+            0,
+            ctypes.byref(info),
+            expected_size,
+        )
+        if rc != expected_size:
+            return None
+        exe = self.pid_path(pid)
+        if not exe:
+            return None
+        return ProcessSnapshot(
+            pid=int(info.pbi_pid),
+            ppid=int(info.pbi_ppid),
+            uid=int(info.pbi_uid),
+            birth_sec=int(info.pbi_start_tvsec),
+            birth_usec=int(info.pbi_start_tvusec),
+            executable=exe,
+        )
+
+    def read_procargs(self, pid: int) -> tuple[list[str], list[str]]:
+        mib = (ctypes.c_int * 3)(CTL_KERN, KERN_PROCARGS2, int(pid))
+        size = ctypes.c_size_t(0)
+        if self._libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0 or size.value < 4:
+            return ([], [])
+        buf = ctypes.create_string_buffer(size.value)
+        if self._libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+            return ([], [])
+        raw = buf.raw[: size.value]
+        (argc,) = struct.unpack_from("<i", raw, 0)
+        cursor = raw.find(b"\x00", 4)
+        if cursor == -1:
+            return ([], [])
+        while cursor < len(raw) and raw[cursor] == 0:
+            cursor += 1
+        argv: list[str] = []
+        for _ in range(max(0, min(argc, 128))):
+            nul = raw.find(b"\x00", cursor)
+            if nul == -1:
+                break
+            argv.append(raw[cursor:nul].decode("utf-8", errors="replace"))
+            cursor = nul + 1
+        envp: list[str] = []
+        for _ in range(512):
+            if cursor >= len(raw) or raw[cursor] == 0:
+                break
+            nul = raw.find(b"\x00", cursor)
+            if nul == -1:
+                break
+            entry = raw[cursor:nul].decode("utf-8", errors="replace")
+            if not entry:
+                break
+            envp.append(entry)
+            cursor = nul + 1
+        return (argv, envp)
+
+    def read_argv(self, pid: int) -> list[str]:
+        return self.read_procargs(pid)[0]
+
+
+class CodeSignatureVerifier:
+    """Verifies Apple Developer ID signatures with inode+mtime caching."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cache: dict[tuple[Any, ...], tuple[bool, str]] = {}
+
+    def verify(
+        self,
+        target_path: str,
+        required_team_id: str,
+        required_identifier: str | None = None,
+    ) -> tuple[bool, str]:
+        try:
+            st = os.stat(target_path)
+        except OSError as exc:
+            return (False, f"stat failed for {target_path}: {exc}")
+
+        key = (target_path, st.st_dev, st.st_ino, st.st_mtime_ns, required_team_id, required_identifier)
+        with self._lock:
+            cached = self._cache.get(key)
+            if cached is not None:
+                return cached
+
+        result = self._run_codesign(target_path, required_team_id, required_identifier)
+        with self._lock:
+            if len(self._cache) > 64:
+                self._cache.clear()
+            self._cache[key] = result
+        return result
+
+    @staticmethod
+    def _run_codesign(
+        target_path: str,
+        required_team_id: str,
+        required_identifier: str | None,
+    ) -> tuple[bool, str]:
+        try:
+            verify_proc = subprocess.run(
+                ["/usr/bin/codesign", "--verify", "--strict", target_path],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            if verify_proc.returncode != 0:
+                return (False, f"codesign verify failed: {verify_proc.stderr.strip()}")
+
+            meta_proc = subprocess.run(
+                ["/usr/bin/codesign", "-dv", "--verbose=2", target_path],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            combined = f"{meta_proc.stderr or ''}\n{meta_proc.stdout or ''}"
+            if not required_team_id or not re.search(
+                rf"^TeamIdentifier={re.escape(required_team_id)}$",
+                combined,
+                re.MULTILINE,
+            ):
+                return (False, f"TeamIdentifier mismatch on {target_path}")
+            if required_identifier and not re.search(
+                rf"^Identifier={re.escape(required_identifier)}$",
+                combined,
+                re.MULTILINE,
+            ):
+                return (False, f"Bundle Identifier mismatch on {target_path}")
+            return (True, "ok")
+        except Exception as exc:
+            return (False, f"codesign execution error: {exc}")
+
+
+class PeerSecurityGuard:
+    """Enforces kernel peer credentials, ancestry, code signatures, and secret token auth."""
+
+    def __init__(
+        self,
+        policy_path: str,
+        token_path: str,
+        kernel: DarwinKernelInspector,
+        codesign: CodeSignatureVerifier,
+    ) -> None:
+        self._policy_path = policy_path
+        self._token_path = token_path
+        self._kernel = kernel
+        self._codesign = codesign
+
+    def load_policy(self) -> dict[str, Any]:
+        with open(self._policy_path, "r", encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def verify_socket_peer(self, conn: socket.socket) -> tuple[bool, str, ProcessSnapshot | None]:
+        try:
+            cred_raw = conn.getsockopt(SOL_LOCAL, LOCAL_PEERCRED, 76)
+            _version, peer_uid = struct.unpack_from("<II", cred_raw, 0)
+            pid_raw = conn.getsockopt(SOL_LOCAL, LOCAL_PEERPID, 4)
+            (peer_pid,) = struct.unpack("<i", pid_raw)
+        except OSError as exc:
+            return (False, f"getsockopt peer credentials failed: {exc}", None)
+
+        expected_uid = os.getuid()
+        if peer_uid != expected_uid:
+            return (False, f"UID mismatch: peer={peer_uid} expected={expected_uid}", None)
+        if peer_pid <= 1:
+            return (False, f"Invalid peer PID: {peer_pid}", None)
+
+        snap = self._kernel.inspect_process(peer_pid)
+        if snap is None or snap.uid != expected_uid:
+            return (False, f"Unable to inspect kernel process state for pid={peer_pid}", None)
+
+        try:
+            policy = self.load_policy()
+        except Exception as exc:
+            return (False, f"Policy load failure: {exc}", snap)
+
+        allowed_exes = {os.path.realpath(p) for p in policy.get("allowed_client_executables", []) if p}
+        if not allowed_exes or snap.executable not in allowed_exes:
+            return (False, f"Disallowed peer executable: {snap.executable}", snap)
+
+        raw_script = str(policy.get("allowed_client_script") or "").strip()
+        if not raw_script:
+            return (False, "Policy missing allowed_client_script", snap)
+        allowed_script = os.path.realpath(raw_script)
+
+        argv, envp = self._kernel.read_procargs(peer_pid)
+        if len(argv) != 2:
+            return (False, f"Client argc={len(argv)} rejected (expected exact [node, script])", snap)
+        try:
+            script_ok = os.path.realpath(argv[1]) == allowed_script
+        except OSError:
+            script_ok = False
+        if not script_ok:
+            return (False, "Client argv[1] does not match registered MCP server script", snap)
+
+        blocked_env_prefixes = (
+            "NODE_OPTIONS=",
+            "DYLD_INSERT_LIBRARIES=",
+            "DYLD_LIBRARY_PATH=",
+            "DYLD_FRAMEWORK_PATH=",
+            "DYLD_FALLBACK_LIBRARY_PATH=",
+            "DYLD_FORCE_FLAT_NAMESPACE=",
+        )
+        for entry in envp:
+            for prefix in blocked_env_prefixes:
+                if entry.startswith(prefix) and entry[len(prefix) :].strip():
+                    return (False, f"Rejected dangerous client env variable: {prefix[:-1]}", snap)
+
+        parent_snap = self._kernel.inspect_process(snap.ppid)
+        if parent_snap is None or parent_snap.uid != expected_uid:
+            return (False, f"Parent process pid={snap.ppid} missing or UID mismatch", snap)
+
+        allowed_parents = {os.path.realpath(p) for p in policy.get("allowed_parent_paths", []) if p}
+        if not allowed_parents or parent_snap.executable not in allowed_parents:
+            return (False, f"Disallowed parent binary: {parent_snap.executable}", snap)
+
+        team_id = str(policy.get("required_team_id") or "").strip()
+        if not team_id:
+            return (False, "Policy missing required_team_id", snap)
+        ok_parent, msg_parent = self._codesign.verify(parent_snap.executable, team_id)
+        if not ok_parent:
+            return (False, f"Parent signature rejected: {msg_parent}", snap)
+
+        raw_bundles = [b for b in policy.get("allowed_app_bundles", []) if b]
+        if not raw_bundles:
+            return (False, "Policy missing allowed_app_bundles", snap)
+        matched_bundle = None
+        for bundle in raw_bundles:
+            real_bundle = os.path.realpath(bundle)
+            if parent_snap.executable.startswith(real_bundle + os.sep):
+                matched_bundle = real_bundle
+                break
+        if not matched_bundle:
+            return (False, "Parent binary resides outside allowed .app bundle", snap)
+
+        ok_bundle, msg_bundle = self._codesign.verify(
+            matched_bundle,
+            team_id,
+            policy.get("required_bundle_id"),
+        )
+        if not ok_bundle:
+            return (False, f"App bundle signature rejected: {msg_bundle}", snap)
+
+        if parent_snap.ppid > 1:
+            grand_snap = self._kernel.inspect_process(parent_snap.ppid)
+            if grand_snap and not grand_snap.executable.startswith(matched_bundle + os.sep):
+                return (
+                    False,
+                    f"Grandparent outside allowed .app bundle: {grand_snap.executable}",
+                    snap,
+                )
+
+        return (True, "verified", snap)
+
+    def verify_token_and_recheck_birth(self, provided_token: str, initial_snap: ProcessSnapshot) -> tuple[bool, str]:
+        try:
+            with open(self._token_path, "r", encoding="utf-8") as handle:
+                expected_token = handle.read().strip()
+        except OSError as exc:
+            return (False, f"Token file unreadable: {exc}")
+
+        if not expected_token or not hmac.compare_digest(provided_token, expected_token):
+            return (False, "Invalid secret token")
+
+        current_snap = self._kernel.inspect_process(initial_snap.pid)
+        if (
+            current_snap is None
+            or current_snap.birth_sec != initial_snap.birth_sec
+            or current_snap.birth_usec != initial_snap.birth_usec
+            or current_snap.executable != initial_snap.executable
+        ):
+            return (False, "Peer process identity changed during handshake (TOCTOU blocked)")
+
+        return (True, "authenticated")
+
+
+class AntigravityHubClient:
+    """
+    Securely bridges the Chrome Side Panel & Extension to the local Antigravity
+    ConversationService, official `agy models` CLI, `agentapi`, and transcripts
+    after verifying the daemon's Apple signature.
+    """
+
+    def __init__(
+        self,
+        kernel: DarwinKernelInspector,
+        codesign: CodeSignatureVerifier,
+        guard: PeerSecurityGuard,
+    ) -> None:
+        self._home = os.path.expanduser("~")
+        self._ag_dir = os.path.join(self._home, ".gemini", "antigravity")
+        self._projects_dir = os.path.join(self._home, ".gemini", "config", "projects")
+        self._pending_msg_root = os.path.join(self._home, ".gemini", "chrome-bridge", "pending-messages")
+        self._agentapi_bin = os.path.join(self._ag_dir, "bin", "agentapi")
+        self._kernel = kernel
+        self._codesign = codesign
+        self._guard = guard
+
+        self._models_lock = threading.Lock()
+        self._models_cache: tuple[float, list[dict[str, str]]] = (0.0, [])
+        self._effort_order_cache: tuple[float, list[str]] = (0.0, [])
+        self._quota_cache: tuple[float, list[dict[str, Any]]] = (0.0, [])
+        self._catalog_refreshing = False
+        self._title_cache_lock = threading.Lock()
+        self._title_cache: dict[str, tuple[float, str, bool]] = {}
+        self._hub_cache_lock = threading.Lock()
+        self._hub_cache: tuple[float, int, int, int, dict[str, Any]] | None = None
+
+    def warm_caches_async(self) -> None:
+        """Pre-warms live `agy models`, `/effort`, and `/usage` caches concurrently in background."""
+        with self._models_lock:
+            if self._catalog_refreshing:
+                return
+            self._catalog_refreshing = True
+        threading.Thread(target=self._safe_warm_models, daemon=True).start()
+
+    def _safe_warm_models(self) -> None:
+        try:
+            threads = [
+                threading.Thread(target=self.list_models, kwargs={"force_refresh": True}, daemon=True),
+                threading.Thread(target=self.get_effort_order, kwargs={"force_refresh": True}, daemon=True),
+                threading.Thread(target=self.get_quota_groups, kwargs={"force_refresh": True}, daemon=True),
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=14.0)
+        except Exception:
+            pass
+        finally:
+            with self._models_lock:
+                self._catalog_refreshing = False
+
+    @staticmethod
+    def _decode_transcript_args(raw_args: Any) -> dict[str, Any]:
+        if isinstance(raw_args, str):
+            try:
+                parsed = json.loads(raw_args)
+                raw_args = parsed if isinstance(parsed, dict) else {}
+            except Exception:
+                return {}
+        if not isinstance(raw_args, dict):
+            return {}
+        out: dict[str, Any] = {}
+        for k, v in raw_args.items():
+            if isinstance(v, str):
+                stripped = v.strip()
+                if stripped and (
+                    stripped[0] in ('"', "{", "[")
+                    or stripped in ("true", "false", "null")
+                    or stripped.lstrip("-").isdigit()
+                ):
+                    try:
+                        out[k] = json.loads(stripped)
+                        continue
+                    except Exception:
+                        pass
+            out[k] = v
+        return out
+
+    @classmethod
+    def _extract_chrome_tool_calls(cls, step: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+        raw_calls = step.get("tool_calls")
+        if not isinstance(raw_calls, list) or not raw_calls:
+            return []
+        extracted: list[tuple[str, dict[str, Any]]] = []
+        for call in raw_calls:
+            if not isinstance(call, dict):
+                continue
+            raw_name = str(call.get("name") or "")
+            c_args = cls._decode_transcript_args(call.get("args") or call.get("arguments"))
+            if raw_name == "call_mcp_tool":
+                if c_args.get("ServerName") != "chrome-bridge_local_chrome":
+                    continue
+                tname = str(c_args.get("ToolName") or "")
+                targs = cls._decode_transcript_args(c_args.get("Arguments"))
+                if tname.startswith("chrome_"):
+                    extracted.append((tname, targs))
+            elif "chrome_" in raw_name:
+                idx = raw_name.find("chrome_")
+                extracted.append((raw_name[idx:], c_args))
+        return extracted
+
+    def _score_transcript_caller(
+        self,
+        tr_path: str,
+        expected_tool: str,
+        params: dict[str, Any],
+    ) -> int:
+        try:
+            size = os.path.getsize(tr_path)
+            with open(tr_path, "rb") as fh:
+                if size > 65536:
+                    fh.seek(size - 65536)
+                    fh.readline()
+                raw_lines = fh.read().decode("utf-8", errors="replace").splitlines()
+        except OSError:
+            return 0
+
+        steps: list[dict[str, Any]] = []
+        for line in raw_lines:
+            if not line.strip():
+                continue
+            try:
+                parsed = json.loads(line)
+                if isinstance(parsed, dict):
+                    steps.append(parsed)
+            except json.JSONDecodeError:
+                continue
+
+        if not steps:
+            return 0
+
+        best_score = 0
+        seen_planner = False
+        for step in reversed(steps[-24:]):
+            stype = step.get("type")
+            if stype == "PLANNER_RESPONSE":
+                raw_calls = step.get("tool_calls")
+                has_any_tools = isinstance(raw_calls, list) and len(raw_calls) > 0
+                if not seen_planner and not has_any_tools:
+                    # Turn already concluded with a plain assistant message
+                    return 0
+                chrome_calls = self._extract_chrome_tool_calls(step)
+                for tool_name, tool_args in chrome_calls:
+                    score = 200 if seen_planner else 600
+                    if expected_tool and tool_name == expected_tool:
+                        score += 1000 if not seen_planner else 300
+                    for key in ("tabId", "url", "ref", "selector"):
+                        req_val = params.get(key)
+                        if req_val is not None and req_val != "" and tool_args.get(key) == req_val:
+                            score += 500
+                    if score > best_score:
+                        best_score = score
+                seen_planner = True
+            elif stype == "USER_INPUT" and seen_planner:
+                break
+
+        return best_score
+
+    def detect_active_browser_caller(
+        self,
+        action_name: str = "",
+        params: dict[str, Any] | None = None,
+    ) -> tuple[str, str]:
+        """
+        Identifies which Antigravity conversationId is actively invoking Chrome MCP tools
+        by parsing structured `PLANNER_RESPONSE.tool_calls` entries in recent transcripts
+        (never matching prose mentions or already-finished turns).
+        """
+        brain_dir = os.path.join(self._ag_dir, "brain")
+        if not os.path.isdir(brain_dir):
+            return ("", "")
+
+        expected_tool = f"chrome_{action_name}" if action_name else ""
+        safe_params = params if isinstance(params, dict) else {}
+
+        for attempt in range(2):
+            now = time.time()
+            candidates: list[tuple[float, str, str]] = []
+            try:
+                for entry in os.scandir(brain_dir):
+                    if not entry.is_dir() or not UUID_RE.match(entry.name):
+                        continue
+                    tr_path = os.path.join(entry.path, ".system_generated", "logs", "transcript.jsonl")
+                    try:
+                        st = os.stat(tr_path)
+                    except OSError:
+                        continue
+                    if now - st.st_mtime <= 60.0:
+                        candidates.append((st.st_mtime, entry.name, tr_path))
+            except OSError:
+                return ("", "")
+
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            scored: list[tuple[int, float, str]] = []
+            for mtime, cid, tr_path in candidates[:12]:
+                score = self._score_transcript_caller(tr_path, expected_tool, safe_params)
+                if score > 0:
+                    scored.append((score, mtime, cid))
+
+            if scored:
+                scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                winner_cid = scored[0][2]
+                title_info = self.get_conversation_title(winner_cid)
+                return (winner_cid, title_info.get("title") or "")
+
+            if attempt == 0:
+                time.sleep(0.035)
+
+        return ("", "")
+
+    def dispatch(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "ag_get_bootstrap":
+            return self.get_bootstrap(force_refresh_models=bool(params.get("refreshModels")))
+        if method == "ag_get_session":
+            return self.get_session(str(params.get("conversationId", "")))
+        if method == "ag_get_title":
+            return self.get_conversation_title(str(params.get("conversationId", "")), bypass_cache=True)
+        if method == "ag_check_conversations":
+            return self.check_conversations(params.get("conversationIds"))
+        if method == "ag_find_conversation_by_title":
+            return self.find_conversation_by_title(str(params.get("title") or ""))
+        if method == "ag_send_prompt":
+            return self.send_prompt(params)
+        if method == "ag_get_media_preview":
+            return self.get_media_preview(
+                str(params.get("conversationId") or ""),
+                str(params.get("mediaId") or ""),
+            )
+        if method == "ag_render_attachment_preview":
+            return self.render_attachment_preview(
+                str(params.get("name") or ""),
+                str(params.get("dataBase64") or ""),
+            )
+        if method == "ag_open_desktop_app":
+            return self.open_desktop_app()
+        raise ValueError(f"Unsupported host method: {method}")
+
+    def get_bootstrap(self, force_refresh_models: bool = False) -> dict[str, Any]:
+        hub = self._discover_verified_hub()
+        projects = self._load_projects_map()
+        if force_refresh_models:
+            self._safe_warm_models()
+        models = self.list_models(force_refresh=False)
+        effort_order = self.get_effort_order(force_refresh=False)
+        quota_groups = self.get_quota_groups(force_refresh=False)
+        valid_ids = {m["id"] for m in models}
+        desktop_model = self._detect_active_desktop_model(valid_ids)
+        if not models and desktop_model:
+            models = [
+                {
+                    "id": desktop_model,
+                    "label": desktop_model,
+                    "family": desktop_model,
+                    "variant": "",
+                }
+            ]
+        families = self.group_models_into_families(models, effort_order, quota_groups)
+        if not desktop_model and families:
+            desktop_model = families[0]["defaultId"]
+        return {
+            "available": hub is not None,
+            "models": models,
+            "modelFamilies": families,
+            "quotaGroups": quota_groups,
+            "defaultModelId": desktop_model,
+            "projects": sorted(projects.values(), key=lambda p: p["name"].lower()),
+        }
+
+    def _detect_active_desktop_model(self, valid_ids: set[str]) -> str:
+        """Reads the newest active model ID used in Antigravity Desktop so Chrome matches it out of the box."""
+        brain_dir = os.path.join(self._ag_dir, "brain")
+        if not os.path.isdir(brain_dir):
+            return ""
+        candidates: list[tuple[float, str]] = []
+        try:
+            for entry in os.scandir(brain_dir):
+                if not entry.is_dir() or not UUID_RE.match(entry.name):
+                    continue
+                tr_path = os.path.join(entry.path, ".system_generated", "logs", "transcript.jsonl")
+                try:
+                    st = os.stat(tr_path)
+                    candidates.append((st.st_mtime, tr_path))
+                except OSError:
+                    continue
+        except OSError:
+            return ""
+
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        for _mtime, tr_path in candidates[:8]:
+            try:
+                size = os.path.getsize(tr_path)
+                with open(tr_path, "rb") as fh:
+                    if size > 32768:
+                        fh.seek(size - 32768)
+                        fh.readline()
+                    lines = fh.read().decode("utf-8", errors="replace").splitlines()
+                for line in reversed(lines):
+                    if not line.strip():
+                        continue
+                    try:
+                        step = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if step.get("type") == "PLANNER_RESPONSE":
+                        mid = str(step.get("model") or "").strip()
+                        if mid and (not valid_ids or mid in valid_ids):
+                            return mid
+            except OSError:
+                continue
+        return ""
+
+    def list_models(self, force_refresh: bool = False) -> list[dict[str, str]]:
+        """Fetches the exact real model catalog available in this user's Antigravity account via `agy models`."""
+        now = time.time()
+        should_bg_refresh = False
+        cached_copy: list[dict[str, str]] | None = None
+        with self._models_lock:
+            cached_at, cached_models = self._models_cache
+            age = now - cached_at
+            if not force_refresh and cached_models and age < MODELS_CACHE_TTL_SECONDS:
+                should_bg_refresh = age >= MODELS_BG_REFRESH_SECONDS
+                cached_copy = list(cached_models)
+        if cached_copy is not None:
+            if should_bg_refresh:
+                self.warm_caches_async()
+            return cached_copy
+
+        agy_bin = self._resolve_agy_binary()
+        if not agy_bin:
+            return list(cached_models) if cached_models else []
+
+        env = {
+            "HOME": self._home,
+            "PATH": "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin",
+        }
+        try:
+            proc = subprocess.run(
+                [agy_bin, "models"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=12,
+            )
+            if proc.returncode != 0:
+                return list(cached_models) if cached_models else []
+            parsed = self.parse_agy_models_output(proc.stdout)
+            if parsed:
+                with self._models_lock:
+                    self._models_cache = (time.time(), parsed)
+                return list(parsed)
+        except Exception:
+            pass
+        return list(cached_models) if cached_models else []
+
+    @staticmethod
+    def parse_agy_models_output(stdout: str) -> list[dict[str, str]]:
+        models: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for raw_line in stdout.splitlines():
+            clean = ANSI_RE.sub("", raw_line.split("\r")[-1]).strip()
+            if not clean:
+                continue
+            model_id = ""
+            label = ""
+            if "\t" in clean:
+                left, right = clean.split("\t", 1)
+                model_id, label = left.strip(), right.strip()
+            else:
+                m = re.match(r"^([a-zA-Z0-9][a-zA-Z0-9._-]{1,80})\s{2,}(.+)$", clean)
+                if m:
+                    model_id, label = m.group(1).strip(), m.group(2).strip()
+            if not model_id or not label or not MODEL_ID_RE.match(model_id) or model_id in seen:
+                continue
+            # Exclude Orchestrator meta-router entries (not standalone selectable models in Side Panel)
+            if "orchestrator" in model_id.lower():
+                continue
+            seen.add(model_id)
+            fam_match = re.match(r"^(.+?)\s*\(([^)]+)\)$", label)
+            family = fam_match.group(1).strip() if fam_match else label
+            variant = fam_match.group(2).strip() if fam_match else ""
+            models.append(
+                {
+                    "id": model_id,
+                    "label": label,
+                    "family": family,
+                    "variant": variant,
+                }
+            )
+        return models
+
+    def get_effort_order(self, force_refresh: bool = False) -> list[str]:
+        """Fetches Antigravity's canonical lightest-to-heaviest effort tier order via `agy -p /effort --output-format json`."""
+        now = time.time()
+        with self._models_lock:
+            cached_at, cached_order = self._effort_order_cache
+            if not force_refresh and cached_order and (now - cached_at) < 300.0:
+                return list(cached_order)
+
+        agy_bin = self._resolve_agy_binary()
+        if not agy_bin:
+            return list(cached_order) if cached_order else []
+
+        env = {"HOME": self._home, "PATH": "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"}
+        try:
+            proc = subprocess.run(
+                [agy_bin, "-p", "/effort", "--output-format", "json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                payload = json.loads(proc.stdout.strip().splitlines()[-1])
+                avail = ((payload.get("command") or {}).get("data") or {}).get("available")
+                if isinstance(avail, list) and avail:
+                    order = [str(x).strip().lower() for x in avail if str(x).strip()]
+                    with self._models_lock:
+                        self._effort_order_cache = (time.time(), order)
+                    return list(order)
+        except Exception:
+            pass
+        return list(cached_order) if cached_order else []
+
+    def get_quota_groups(self, force_refresh: bool = False) -> list[dict[str, Any]]:
+        """Fetches live 5-hour and weekly remaining quota percentages via `agy -p /usage --output-format json`."""
+        now = time.time()
+        should_bg_refresh = False
+        cached_copy: list[dict[str, Any]] | None = None
+        with self._models_lock:
+            cached_at, cached_groups = self._quota_cache
+            age = now - cached_at
+            if not force_refresh and cached_groups and age < 45.0:
+                should_bg_refresh = age >= 15.0
+                cached_copy = list(cached_groups)
+        if cached_copy is not None:
+            if should_bg_refresh:
+                self.warm_caches_async()
+            return cached_copy
+
+        agy_bin = self._resolve_agy_binary()
+        if not agy_bin:
+            return list(cached_groups) if cached_groups else []
+
+        env = {"HOME": self._home, "PATH": "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"}
+        try:
+            proc = subprocess.run(
+                [agy_bin, "-p", "/usage", "--output-format", "json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=12,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                payload = json.loads(proc.stdout.strip().splitlines()[-1])
+                parsed = self.parse_agy_usage_json(payload)
+                if parsed:
+                    with self._models_lock:
+                        self._quota_cache = (time.time(), parsed)
+                    return list(parsed)
+        except Exception:
+            pass
+        return list(cached_groups) if cached_groups else []
+
+    @staticmethod
+    def parse_agy_usage_json(payload: dict[str, Any]) -> list[dict[str, Any]]:
+        raw_groups = ((payload.get("command") or {}).get("data") or {}).get("groups")
+        if not isinstance(raw_groups, list):
+            return []
+
+        out: list[dict[str, Any]] = []
+        for grp in raw_groups:
+            if not isinstance(grp, dict):
+                continue
+            gname = str(grp.get("name") or "").strip()
+            gdesc = str(grp.get("description") or "").strip()
+            buckets = grp.get("buckets") if isinstance(grp.get("buckets"), list) else []
+
+            five_h_pct: int | None = None
+            weekly_pct: int | None = None
+            five_h_desc = ""
+            weekly_desc = ""
+
+            for b in buckets:
+                if not isinstance(b, dict):
+                    continue
+                win = str(b.get("window") or "").strip().lower()
+                frac = b.get("remaining_fraction")
+                if not isinstance(frac, (int, float)):
+                    continue
+                pct = max(0, min(100, int(round(float(frac) * 100.0))))
+                bdesc = str(b.get("description") or "").strip()
+                if win == "5h":
+                    five_h_pct = pct
+                    five_h_desc = bdesc
+                elif win == "weekly":
+                    weekly_pct = pct
+                    weekly_desc = bdesc
+
+            out.append(
+                {
+                    "name": gname,
+                    "description": gdesc,
+                    "fiveHourPct": five_h_pct,
+                    "weeklyPct": weekly_pct,
+                    "fiveHourHint": five_h_desc,
+                    "weeklyHint": weekly_desc,
+                }
+            )
+        return out
+
+    @staticmethod
+    def _match_quota_for_family(family: str, quota_groups: list[dict[str, Any]]) -> dict[str, Any] | None:
+        if not family or not quota_groups:
+            return None
+        fam_low = family.lower()
+        for grp in quota_groups:
+            desc_low = str(grp.get("description") or "").lower()
+            if fam_low in desc_low:
+                return {
+                    "fiveHourPct": grp.get("fiveHourPct"),
+                    "weeklyPct": grp.get("weeklyPct"),
+                    "fiveHourHint": grp.get("fiveHourHint") or "",
+                    "weeklyHint": grp.get("weeklyHint") or "",
+                }
+        first_token = fam_low.split()[0] if fam_low.split() else ""
+        if first_token:
+            for grp in quota_groups:
+                name_low = str(grp.get("name") or "").lower()
+                if first_token in name_low:
+                    return {
+                        "fiveHourPct": grp.get("fiveHourPct"),
+                        "weeklyPct": grp.get("weeklyPct"),
+                        "fiveHourHint": grp.get("fiveHourHint") or "",
+                        "weeklyHint": grp.get("weeklyHint") or "",
+                    }
+        return None
+
+    @classmethod
+    def group_models_into_families(
+        cls,
+        models: list[dict[str, str]],
+        effort_order: list[str] | None = None,
+        quota_groups: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """
+        Dynamically groups flat `(id, label)` model entries from `agy models`, ordering
+        variants by Antigravity's `/effort` tier order and attaching live `/usage` quotas,
+        with zero hardcoded model or effort strings.
+        """
+        rank_map = {name.lower(): idx for idx, name in enumerate(effort_order or [])}
+        order: list[str] = []
+        grouped: dict[str, list[dict[str, str]]] = {}
+
+        for item in models:
+            fam = item.get("family") or item.get("label") or item["id"]
+            if fam not in grouped:
+                order.append(fam)
+                grouped[fam] = []
+            grouped[fam].append(
+                {
+                    "id": item["id"],
+                    "variant": item.get("variant") or "",
+                    "label": item["label"],
+                }
+            )
+
+        out: list[dict[str, Any]] = []
+        for fam in order:
+            raw_variants = grouped[fam]
+            # Preserve `agy models`'s first listed entry as the family's default before sorting display order
+            default_id = raw_variants[0]["id"]
+            if rank_map and all(v["variant"].lower() in rank_map for v in raw_variants):
+                variants = sorted(raw_variants, key=lambda v: rank_map[v["variant"].lower()])
+            else:
+                variants = raw_variants
+
+            out.append(
+                {
+                    "family": fam,
+                    "defaultId": default_id,
+                    "variants": variants,
+                    "quota": cls._match_quota_for_family(fam, quota_groups or []),
+                }
+            )
+        return out
+
+    def _resolve_agy_binary(self) -> str:
+        candidates = [
+            os.path.join(self._home, ".local", "bin", "agy"),
+            os.path.join(self._home, ".antigravity", "bin", "agy"),
+            os.path.join(self._ag_dir, "bin", "agy"),
+            "/opt/homebrew/bin/agy",
+            "/usr/local/bin/agy",
+            shutil.which("agy") or "",
+        ]
+        for path in candidates:
+            if path and os.path.isfile(path) and os.access(path, os.X_OK):
+                return path
+        return ""
+
+    @staticmethod
+    def _is_conversation_not_found(exc: urllib.error.HTTPError) -> bool:
+        if exc.code != 404:
+            return False
+        try:
+            body = exc.read().decode("utf-8", errors="replace")
+        except Exception:
+            body = ""
+        return "not_found" in body
+
+    def _cleanup_deleted_conversation(self, cid: str) -> None:
+        with self._title_cache_lock:
+            self._title_cache.pop(cid, None)
+        if not UUID_RE.match(cid):
+            return
+        conv_dir = os.path.join(self._pending_msg_root, cid)
+        try:
+            if os.path.isdir(conv_dir) and not os.path.islink(conv_dir):
+                shutil.rmtree(conv_dir, ignore_errors=True)
+        except OSError:
+            pass
+
+    def check_conversations(self, raw_ids: Any) -> dict[str, Any]:
+        if not isinstance(raw_ids, list) or not raw_ids:
+            return {"hubRunning": False, "deletedIds": [], "titles": {}}
+
+        hub = self._discover_verified_hub()
+        if hub is None:
+            return {"hubRunning": False, "deletedIds": [], "titles": {}}
+
+        seen: set[str] = set()
+        deleted_ids: list[str] = []
+        titles: dict[str, str] = {}
+
+        for raw in raw_ids[:32]:
+            cid = str(raw or "").strip()
+            if not UUID_RE.match(cid) or cid in seen:
+                continue
+            seen.add(cid)
+            try:
+                conv = self._post_conversation_rpc(hub, "GetConversation", {"conversationId": cid})
+                annotations = conv.get("annotations") or {}
+                if annotations.get("archived") is True:
+                    deleted_ids.append(cid)
+                    self._cleanup_deleted_conversation(cid)
+                    continue
+                ann_title = str(annotations.get("title") or "").strip()
+                raw_summary = str((conv.get("state") or {}).get("summary") or "").strip()
+                if raw_summary.startswith("[CONTINUITY HANDOFF"):
+                    raw_summary = ""
+                resolved_title = ann_title or raw_summary
+                if resolved_title:
+                    titles[cid] = resolved_title
+            except urllib.error.HTTPError as exc:
+                if self._is_conversation_not_found(exc):
+                    deleted_ids.append(cid)
+                    self._cleanup_deleted_conversation(cid)
+            except Exception:
+                continue
+
+        return {
+            "hubRunning": True,
+            "deletedIds": deleted_ids,
+            "titles": titles,
+        }
+
+    @staticmethod
+    def _format_chip_title(raw: str, max_len: int = 42) -> str:
+        collapsed = re.sub(r"\s+", " ", str(raw or "")).strip()
+        if not collapsed:
+            return ""
+        if len(collapsed) <= max_len:
+            return collapsed
+        return collapsed[: max_len - 3].rstrip() + "..."
+
+    def find_conversation_by_title(self, raw_title: str) -> dict[str, Any]:
+        target = re.sub(r"\s+", " ", str(raw_title or "")).strip()
+        if not target or target in ("Antigravity", "New Chat"):
+            return {"conversationId": "", "title": "", "model": ""}
+
+        prefix = target[:-3].rstrip() if target.endswith("...") and len(target) >= 12 else ""
+
+        hub = self._discover_verified_hub()
+        if hub is None:
+            return {"conversationId": "", "title": "", "model": ""}
+
+        try:
+            res = self._post_conversation_rpc(
+                hub,
+                "ListConversations",
+                {"pageSize": 60, "includeArchived": False},
+            )
+        except Exception:
+            return {"conversationId": "", "title": "", "model": ""}
+
+        conversations = res.get("conversations")
+        if not isinstance(conversations, list):
+            return {"conversationId": "", "title": "", "model": ""}
+
+        for conv in conversations:
+            if not isinstance(conv, dict):
+                continue
+            cid = str(conv.get("id") or "").strip()
+            if not UUID_RE.match(cid):
+                continue
+            annotations = conv.get("annotations") or {}
+            if annotations.get("archived") is True:
+                continue
+            ann_title = str(annotations.get("title") or "").strip()
+            raw_summary = str((conv.get("state") or {}).get("summary") or "").strip()
+            if raw_summary.startswith("[CONTINUITY HANDOFF"):
+                raw_summary = ""
+            resolved = re.sub(r"\s+", " ", ann_title or raw_summary).strip()
+            if not resolved:
+                continue
+            matched = (
+                resolved == target
+                or self._format_chip_title(resolved, 42) == target
+                or self._format_chip_title(resolved, 32) == target
+                or (bool(prefix) and resolved.startswith(prefix))
+            )
+            if matched:
+                _, _, detected_model = self._read_transcript_tail(cid, is_running=False, max_messages=4)
+                return {
+                    "conversationId": cid,
+                    "title": resolved,
+                    "model": detected_model,
+                }
+        return {"conversationId": "", "title": "", "model": ""}
+
+    def get_conversation_title(self, conversation_id: str, bypass_cache: bool = False) -> dict[str, Any]:
+        cid = conversation_id.strip()
+        if not UUID_RE.match(cid):
+            return {"id": cid, "title": "", "hasFinalTitle": False}
+
+        now = time.time()
+        if not bypass_cache:
+            with self._title_cache_lock:
+                entry = self._title_cache.get(cid)
+                if entry is not None:
+                    cached_at, cached_title, has_final = entry
+                    ttl = 8.0 if has_final else 0.8
+                    if (now - cached_at) < ttl:
+                        return {"id": cid, "title": cached_title, "hasFinalTitle": has_final}
+
+        hub = self._discover_verified_hub()
+        if hub is None:
+            return {"id": cid, "title": "", "hasFinalTitle": False}
+
+        try:
+            conv = self._post_conversation_rpc(hub, "GetConversation", {"conversationId": cid})
+            annotations = conv.get("annotations") or {}
+            if annotations.get("archived") is True:
+                self._cleanup_deleted_conversation(cid)
+                return {"id": cid, "deleted": True, "title": "", "hasFinalTitle": False}
+            ann_title = str(annotations.get("title") or "").strip()
+            raw_summary = str((conv.get("state") or {}).get("summary") or "").strip()
+            if raw_summary.startswith("[CONTINUITY HANDOFF"):
+                raw_summary = ""
+            resolved = ann_title or raw_summary
+            has_final = bool(ann_title)
+            with self._title_cache_lock:
+                if len(self._title_cache) > 128:
+                    self._title_cache.clear()
+                self._title_cache[cid] = (now, resolved, has_final)
+            return {"id": cid, "title": resolved, "hasFinalTitle": has_final}
+        except urllib.error.HTTPError as exc:
+            if self._is_conversation_not_found(exc):
+                self._cleanup_deleted_conversation(cid)
+                return {"id": cid, "deleted": True, "title": "", "hasFinalTitle": False}
+            return {"id": cid, "title": "", "hasFinalTitle": False}
+        except Exception:
+            return {"id": cid, "title": "", "hasFinalTitle": False}
+
+    def get_session(self, conversation_id: str) -> dict[str, Any]:
+        cid = conversation_id.strip()
+        if not UUID_RE.match(cid):
+            raise ValueError("Invalid conversation UUID")
+
+        projects = self._load_projects_map()
+        hub = self._discover_verified_hub()
+        run_state = "RUN_STATE_IDLE"
+        title = ""
+        has_final_title = False
+        project_id = ""
+
+        if hub is not None:
+            try:
+                conv = self._post_conversation_rpc(hub, "GetConversation", {"conversationId": cid})
+                annotations = conv.get("annotations") or {}
+                if annotations.get("archived") is True:
+                    self._cleanup_deleted_conversation(cid)
+                    return {"id": cid, "deleted": True, "messages": []}
+                run_state = str((conv.get("state") or {}).get("runState") or "RUN_STATE_IDLE")
+                ann_title = str(annotations.get("title") or "").strip()
+                raw_summary = str((conv.get("state") or {}).get("summary") or "").strip()
+                if raw_summary.startswith("[CONTINUITY HANDOFF"):
+                    raw_summary = ""
+                title = ann_title or raw_summary
+                has_final_title = bool(ann_title)
+                project_id = str((conv.get("metadata") or {}).get("projectId") or "")
+            except urllib.error.HTTPError as exc:
+                if self._is_conversation_not_found(exc):
+                    self._cleanup_deleted_conversation(cid)
+                    return {"id": cid, "deleted": True, "messages": []}
+            except Exception:
+                pass
+
+        messages, active_step, detected_model = self._read_transcript_tail(
+            cid,
+            is_running=(run_state == "RUN_STATE_RUNNING"),
+            max_messages=40,
+        )
+        proj_info = projects.get(project_id)
+        return {
+            "id": cid,
+            "title": title,
+            "hasFinalTitle": has_final_title,
+            "projectId": project_id,
+            "projectName": proj_info["name"] if proj_info else "",
+            "model": detected_model,
+            "runState": run_state,
+            "activeStep": active_step,
+            "messages": messages,
+        }
+
+    @staticmethod
+    def _resolve_attachment_type(raw_name: str, raw_mime: str, decoded: bytes) -> tuple[str, str, bool]:
+        _, ext = os.path.splitext(raw_name.lower())
+        if not ext:
+            ext = MIME_TO_DEFAULT_EXT.get(raw_mime, "")
+        if ext in BLOCKED_EXECUTABLE_EXTS:
+            raise ValueError(
+                f"Executable or disk-image file '{raw_name or ext}' is blocked for security."
+            )
+
+        if not ext or not SAFE_EXT_RE.match(ext):
+            is_likely_text = b"\x00" not in decoded[:4096]
+            ext = ".txt" if is_likely_text else ".dat"
+
+        if ext in BLOCKED_EXECUTABLE_EXTS:
+            raise ValueError(f"Executable file '{raw_name}' is blocked for security.")
+
+        guessed_mime = KNOWN_MIME_BY_EXT.get(ext) or mimetypes.guess_type(f"file{ext}")[0] or ""
+        if not guessed_mime:
+            if raw_mime and "/" in raw_mime and not raw_mime.endswith("octet-stream"):
+                guessed_mime = raw_mime
+            elif b"\x00" not in decoded[:4096]:
+                guessed_mime = "text/plain"
+            else:
+                guessed_mime = "application/octet-stream"
+
+        is_image = (
+            ext in PREVIEWABLE_IMAGE_EXTS
+            or ext == ".svg"
+            or guessed_mime.startswith("image/")
+        )
+        return (ext, guessed_mime, is_image)
+
+    @staticmethod
+    def _transcode_image_with_sips(
+        raw_bytes: bytes,
+        src_ext: str,
+        work_dir: str,
+        max_edge_px: int = 3072,
+        jpeg_quality: int = 90,
+    ) -> bytes | None:
+        sips_bin = "/usr/bin/sips"
+        if not os.path.isfile(sips_bin):
+            return None
+        safe_ext = src_ext if SAFE_EXT_RE.match(src_ext) else ".img"
+        fd_in, tmp_in = tempfile.mkstemp(prefix=".ag_in_", suffix=safe_ext, dir=work_dir)
+        fd_out, tmp_out = tempfile.mkstemp(prefix=".ag_out_", suffix=".jpg", dir=work_dir)
+        os.close(fd_out)
+        try:
+            with os.fdopen(fd_in, "wb") as fh:
+                fh.write(raw_bytes)
+            os.chmod(tmp_in, 0o600)
+            os.chmod(tmp_out, 0o600)
+            cmd = [
+                sips_bin,
+                "-s",
+                "format",
+                "jpeg",
+                "-s",
+                "formatOptions",
+                str(jpeg_quality),
+                "-Z",
+                str(max_edge_px),
+                tmp_in,
+                "--out",
+                tmp_out,
+            ]
+            proc = subprocess.run(cmd, capture_output=True, timeout=10)
+            if proc.returncode == 0 and os.path.isfile(tmp_out) and os.path.getsize(tmp_out) > 0:
+                with open(tmp_out, "rb") as out_fh:
+                    return out_fh.read()
+        except Exception:
+            return None
+        finally:
+            AntigravityHubClient._unlink_quiet(tmp_in)
+            AntigravityHubClient._unlink_quiet(tmp_out)
+        return None
+
+    def render_attachment_preview(self, raw_name: str, data_base64: str) -> dict[str, Any]:
+        """Generates a <550 KB JPEG dataUrl preview for HEIC/HEIF/AVIF/JXL/TIFF/BMP/RAW attachments."""
+        b64 = data_base64.strip()
+        if not b64:
+            return {"dataUrl": ""}
+        try:
+            decoded = base64.b64decode(b64, validate=True)
+        except Exception:
+            return {"dataUrl": ""}
+        if not decoded or len(decoded) > MAX_SINGLE_ATTACHMENT_BYTES:
+            return {"dataUrl": ""}
+
+        _, ext = os.path.splitext(os.path.basename(raw_name).lower())
+        os.makedirs(self._pending_msg_root, mode=0o700, exist_ok=True)
+        jpg_bytes = self._transcode_image_with_sips(
+            decoded,
+            ext or ".heic",
+            self._pending_msg_root,
+            max_edge_px=520,
+            jpeg_quality=78,
+        )
+        if not jpg_bytes or len(jpg_bytes) > MAX_NATIVE_PREVIEW_RAW_BYTES:
+            return {"dataUrl": ""}
+        encoded = base64.b64encode(jpg_bytes).decode("ascii")
+        return {"dataUrl": f"data:image/jpeg;base64,{encoded}"}
+
+    def _validate_attachments(self, raw_attachments: Any) -> list[dict[str, Any]]:
+        if not isinstance(raw_attachments, list) or not raw_attachments:
+            return []
+        if len(raw_attachments) > MAX_ATTACHMENTS_PER_PROMPT:
+            raise ValueError(f"Maximum {MAX_ATTACHMENTS_PER_PROMPT} attachments allowed per message")
+
+        validated: list[dict[str, Any]] = []
+        total_bytes = 0
+        for item in raw_attachments:
+            if not isinstance(item, dict):
+                continue
+            raw_name = os.path.basename(str(item.get("name") or "attachment")).strip()
+            raw_mime = str(item.get("mimeType") or "").strip().lower()
+            b64_data = str(item.get("dataBase64") or "").strip()
+            if not b64_data:
+                raise ValueError("Attachment payload is empty")
+
+            try:
+                decoded = base64.b64decode(b64_data, validate=True)
+            except Exception as exc:
+                raise ValueError(f"Invalid base64 encoding for '{raw_name}'") from exc
+
+            size_b = len(decoded)
+            if size_b == 0:
+                raise ValueError(f"Attachment '{raw_name}' is empty (0 bytes)")
+            if size_b > MAX_SINGLE_ATTACHMENT_BYTES:
+                raise ValueError(f"Attachment '{raw_name}' exceeds 25 MB limit")
+            total_bytes += size_b
+            if total_bytes > MAX_TOTAL_ATTACHMENTS_BYTES:
+                raise ValueError("Total attachments size exceeds 35 MB limit")
+
+            ext, canonical_mime, is_image = self._resolve_attachment_type(raw_name, raw_mime, decoded)
+            orig_stem, orig_ext = os.path.splitext(raw_name)
+            clean_stem = re.sub(r"[^a-zA-Z0-9._ -]", "_", orig_stem or raw_name).strip() or "attachment"
+            shown_ext = orig_ext if orig_ext else ""
+            display_name = f"{clean_stem[:72]}{shown_ext}" if shown_ext else clean_stem[:72]
+            validated.append(
+                {
+                    "displayName": display_name,
+                    "ext": ext,
+                    "mimeType": canonical_mime,
+                    "decoded": decoded,
+                    "sizeBytes": size_b,
+                    "isImage": is_image,
+                }
+            )
+        return validated
+
+    @staticmethod
+    def _prune_temp_media_dir(temp_dir: str, max_age_sec: float = 7 * 86400.0) -> None:
+        now = time.time()
+        try:
+            for entry in os.scandir(temp_dir):
+                if not entry.name.startswith("media_") or entry.is_symlink():
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                    if entry.is_file(follow_symlinks=False) and (now - st.st_mtime) > max_age_sec:
+                        os.unlink(entry.path)
+                except OSError:
+                    continue
+        except OSError:
+            pass
+
+    @staticmethod
+    def _ensure_safe_dir(path: str) -> None:
+        if os.path.islink(path):
+            raise RuntimeError(f"Refusing to write to symlinked directory: {path}")
+        os.makedirs(path, mode=0o700, exist_ok=True)
+
+    def _write_attachments_to_dir(
+        self,
+        target_dir: str,
+        validated: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        saved: list[dict[str, Any]] = []
+        try:
+            for item in validated:
+                ext = item["ext"]
+                payload_bytes = item["decoded"]
+                final_mime = item["mimeType"]
+
+                if ext in SIPS_TRANSCODE_IMAGE_EXTS:
+                    transcoded = self._transcode_image_with_sips(
+                        payload_bytes,
+                        ext,
+                        target_dir,
+                        max_edge_px=3072,
+                        jpeg_quality=90,
+                    )
+                    if transcoded:
+                        ext = ".jpg"
+                        payload_bytes = transcoded
+                        final_mime = "image/jpeg"
+
+                ts_ms = int(time.time() * 1000)
+                media_id = f"media_{ts_ms}_{secrets.token_hex(4)}{ext}"
+                tmp_path = os.path.join(target_dir, f".tmp_{media_id}")
+                final_path = os.path.join(target_dir, media_id)
+
+                fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    with os.fdopen(fd, "wb") as fh:
+                        fh.write(payload_bytes)
+                    os.chmod(tmp_path, 0o600)
+                    os.replace(tmp_path, final_path)
+                except Exception:
+                    self._unlink_quiet(tmp_path)
+                    raise
+
+                saved.append(
+                    {
+                        "id": media_id,
+                        "name": item["displayName"],
+                        "mimeType": final_mime,
+                        "path": os.path.realpath(final_path),
+                        "sizeBytes": len(payload_bytes),
+                        "isImage": item["isImage"],
+                    }
+                )
+        except Exception:
+            for prev in saved:
+                self._unlink_quiet(prev.get("path") or "")
+            raise
+
+        return saved
+
+    def _write_validated_attachments(
+        self,
+        conversation_id: str,
+        validated: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        if not validated:
+            return []
+        if not UUID_RE.match(conversation_id):
+            raise ValueError("Invalid conversation UUID for media upload")
+
+        brain_root = os.path.join(self._ag_dir, "brain")
+        self._ensure_safe_dir(brain_root)
+        conv_brain = os.path.join(brain_root, conversation_id)
+        self._ensure_safe_dir(conv_brain)
+        upload_dir = os.path.join(conv_brain, ".user_uploaded")
+        self._ensure_safe_dir(upload_dir)
+        return self._write_attachments_to_dir(upload_dir, validated)
+
+    def _stage_new_conversation_attachments(
+        self,
+        validated: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        if not validated:
+            return []
+        brain_root = os.path.join(self._ag_dir, "brain")
+        self._ensure_safe_dir(brain_root)
+        temp_dir = os.path.join(brain_root, "tempmediaStorage")
+        self._ensure_safe_dir(temp_dir)
+        self._prune_temp_media_dir(temp_dir)
+        return self._write_attachments_to_dir(temp_dir, validated)
+
+    def _link_staged_attachments_to_conversation(
+        self,
+        conversation_id: str,
+        staged: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        if not staged or not UUID_RE.match(conversation_id):
+            return staged
+        brain_root = os.path.join(self._ag_dir, "brain")
+        self._ensure_safe_dir(brain_root)
+        conv_brain = os.path.join(brain_root, conversation_id)
+        self._ensure_safe_dir(conv_brain)
+        upload_dir = os.path.join(conv_brain, ".user_uploaded")
+        self._ensure_safe_dir(upload_dir)
+
+        linked: list[dict[str, Any]] = []
+        for item in staged:
+            src_path = item["path"]
+            dest_path = os.path.join(upload_dir, item["id"])
+            if not os.path.exists(dest_path):
+                try:
+                    os.link(src_path, dest_path)
+                except OSError:
+                    tmp_dest = os.path.join(upload_dir, f".tmp_{item['id']}")
+                    fd = os.open(tmp_dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    try:
+                        with open(src_path, "rb") as rf, os.fdopen(fd, "wb") as wf:
+                            shutil.copyfileobj(rf, wf)
+                        os.chmod(tmp_dest, 0o600)
+                        os.replace(tmp_dest, dest_path)
+                    except Exception:
+                        self._unlink_quiet(tmp_dest)
+                        raise
+            linked.append({**item, "path": os.path.realpath(dest_path)})
+        return linked
+
+    def _store_conversation_attachments(
+        self,
+        conversation_id: str,
+        raw_attachments: Any,
+    ) -> list[dict[str, Any]]:
+        """
+        Atomically validates and stores user-uploaded media inside Antigravity's native
+        `~/.gemini/antigravity/brain/<conversationId>/.user_uploaded/` directory (0700/0600,
+        symlink-guarded, strict extension/MIME allowlist, size-capped).
+        """
+        if not UUID_RE.match(conversation_id):
+            raise ValueError("Invalid conversation UUID for media upload")
+        validated = self._validate_attachments(raw_attachments)
+        return self._write_validated_attachments(conversation_id, validated)
+
+    def get_media_preview(self, conversation_id: str, media_id: str) -> dict[str, Any]:
+        """
+        Returns a Chrome Native Messaging safe (<1 MiB) dataUrl preview for an image inside
+        `~/.gemini/antigravity/brain/<conversationId>/.user_uploaded/<mediaId>`.
+        """
+        cid = conversation_id.strip()
+        mid = media_id.strip()
+        if not UUID_RE.match(cid) or not MEDIA_FILENAME_RE.match(mid):
+            raise ValueError("Invalid media preview identifier")
+
+        _, ext = os.path.splitext(mid.lower())
+        if ext not in PREVIEWABLE_IMAGE_EXTS:
+            return {"id": mid, "dataUrl": ""}
+
+        upload_dir = os.path.realpath(os.path.join(self._ag_dir, "brain", cid, ".user_uploaded"))
+        target = os.path.join(upload_dir, mid)
+        if os.path.islink(target) or not os.path.isfile(target):
+            return {"id": mid, "dataUrl": ""}
+        resolved = os.path.realpath(target)
+        if os.path.dirname(resolved) != upload_dir:
+            return {"id": mid, "dataUrl": ""}
+
+        size_b = os.path.getsize(resolved)
+        if ext in UNIVERSAL_WEB_IMAGE_EXTS and size_b <= MAX_NATIVE_PREVIEW_RAW_BYTES:
+            mime = UNIVERSAL_WEB_IMAGE_EXTS[ext]
+            with open(resolved, "rb") as fh:
+                b64 = base64.b64encode(fh.read()).decode("ascii")
+            return {"id": mid, "dataUrl": f"data:{mime};base64,{b64}"}
+
+        with open(resolved, "rb") as fh:
+            raw_bytes = fh.read()
+        jpg_bytes = self._transcode_image_with_sips(
+            raw_bytes,
+            ext,
+            upload_dir,
+            max_edge_px=560,
+            jpeg_quality=76,
+        )
+        if jpg_bytes and len(jpg_bytes) <= MAX_NATIVE_PREVIEW_RAW_BYTES:
+            b64 = base64.b64encode(jpg_bytes).decode("ascii")
+            return {"id": mid, "dataUrl": f"data:image/jpeg;base64,{b64}"}
+
+        return {"id": mid, "dataUrl": ""}
+
+    @staticmethod
+    def _compose_tab_context_prompt(
+        raw_text: str,
+        tab_ctx: Any,
+        has_attachments: bool = False,
+    ) -> str:
+        if isinstance(tab_ctx, dict) and tab_ctx.get("url") and (raw_text or has_attachments):
+            tab_id = tab_ctx.get("tabId")
+            tab_title = str(tab_ctx.get("title") or "").strip()[:140]
+            tab_url = str(tab_ctx.get("url") or "").strip()[:600]
+            header = (
+                f"[Active Chrome Tab #{tab_id}: \"{tab_title}\" - {tab_url}]\n"
+                f"(Use chrome-bridge_local_chrome MCP tools visually on tabId={tab_id} if browser inspection or interaction is needed.)"
+            )
+            return f"{header}\n\n{raw_text}" if raw_text else header
+        return raw_text
+
+    @staticmethod
+    def _format_attachment_prompt_blocks(saved_attachments: list[dict[str, Any]]) -> tuple[str, str]:
+        if not saved_attachments:
+            return ("", "")
+        links_block = "\n".join(
+            f"[Attached: {att['name']}](file://{urllib.parse.quote(att['path'], safe='/._-~:')})"
+            for att in saved_attachments
+        )
+        att_lines = "\n".join(
+            f"- {att['mimeType']}: {att['path']} ({att['name']})"
+            for att in saved_attachments
+        )
+        instruction = (
+            f"<ATTACHMENT_INSTRUCTION>\n"
+            f"The user uploaded {len(saved_attachments)} file(s):\n{att_lines}\n"
+            f"Immediately call read_file on each image/PDF/audio/video/text file path above "
+            f"(or inspect Office/archive/binary containers via python3 / textutil) before responding.\n"
+            f"</ATTACHMENT_INSTRUCTION>"
+        )
+        return (links_block, instruction)
+
+    def _build_outbound_panel_message(
+        self,
+        target_id: str,
+        raw_text: str,
+        composed: str,
+        tab_ctx: Any,
+        run_state: str,
+        saved_attachments: list[dict[str, Any]],
+    ) -> tuple[str, str]:
+        if run_state == "RUN_STATE_RUNNING":
+            links_block, instruction = self._format_attachment_prompt_blocks(saved_attachments)
+            body_parts = [p for p in (composed, links_block, instruction) if p]
+            return (f"{PANEL_MSG_MARKER}\n" + "\n\n".join(body_parts), "")
+
+        queued_path = self._queue_pending_user_message(target_id, raw_text, saved_attachments)
+        if isinstance(tab_ctx, dict) and tab_ctx.get("url"):
+            tab_id = tab_ctx.get("tabId")
+            tab_title = str(tab_ctx.get("title") or "").strip()[:140]
+            tab_url = str(tab_ctx.get("url") or "").strip()[:600]
+            outbound = (
+                f"[CHROME_SIDE_PANEL_CONTEXT] Active Chrome Tab #{tab_id}: "
+                f"\"{tab_title}\" - {tab_url}. "
+                f"Use chrome-bridge_local_chrome MCP tools visually with live mouse on tabId={tab_id} if browser inspection or interaction is needed."
+            )
+        else:
+            outbound = "[CHROME_SIDE_PANEL_CONTEXT] Message sent from Antigravity Chrome Side Panel."
+        return (outbound, queued_path)
+
+    def _deliver_agentapi_message(
+        self,
+        hub: dict[str, Any],
+        target_id: str,
+        outbound_message: str,
+        queued_path: str,
+        saved_attachments: list[dict[str, Any]],
+    ) -> None:
+        env = {
+            "HOME": self._home,
+            "PATH": "/usr/bin:/bin",
+            "ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{hub['httpPort']}",
+            "ANTIGRAVITY_CSRF_TOKEN": str(hub["csrfToken"]),
+        }
+        try:
+            proc = subprocess.run(
+                [self._agentapi_bin, "send-message", target_id, outbound_message],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        except Exception:
+            self._unlink_quiet(queued_path)
+            for item in saved_attachments:
+                self._unlink_quiet(item.get("path") or "")
+            raise
+
+        if proc.returncode != 0:
+            self._unlink_quiet(queued_path)
+            for item in saved_attachments:
+                self._unlink_quiet(item.get("path") or "")
+            err_detail = (proc.stderr or proc.stdout or "agentapi send-message failed").strip()
+            raise RuntimeError(err_detail)
+
+    def _start_new_conversation_rpc(
+        self,
+        hub: dict[str, Any],
+        composed: str,
+        model: str,
+        project_id: str,
+        validated_attachments: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        staged = self._stage_new_conversation_attachments(validated_attachments)
+        links_block, instruction = self._format_attachment_prompt_blocks(staged)
+        initial_prompt = "\n\n".join(p for p in (composed, links_block, instruction) if p)
+
+        create_body: dict[str, Any] = {"prompt": [{"text": initial_prompt}]}
+        if UUID_RE.match(project_id):
+            create_body["projectId"] = project_id
+        if model and MODEL_ID_RE.match(model):
+            create_body["model"] = model
+
+        try:
+            created = self._post_conversation_rpc(hub, "CreateConversation", create_body)
+            new_id = str((created.get("conversation") or {}).get("id") or "").strip()
+            if not UUID_RE.match(new_id):
+                raise RuntimeError("CreateConversation returned an invalid conversation UUID")
+        except Exception:
+            for item in staged:
+                self._unlink_quiet(item.get("path") or "")
+            raise
+
+        linked = self._link_staged_attachments_to_conversation(new_id, staged)
+        return {
+            "conversationId": new_id,
+            "created": True,
+            "model": model,
+            "attachments": [
+                {
+                    "id": a["id"],
+                    "name": a["name"],
+                    "mimeType": a["mimeType"],
+                    "sizeBytes": a["sizeBytes"],
+                    "isImage": a["isImage"],
+                }
+                for a in linked
+            ],
+        }
+
+    def send_prompt(self, params: dict[str, Any]) -> dict[str, Any]:
+        hub = self._discover_verified_hub()
+        if hub is None:
+            raise RuntimeError("Antigravity desktop app is not running. Launch Antigravity first.")
+
+        raw_text = str(params.get("text") or "").strip()
+        raw_attachments = params.get("attachments") if isinstance(params.get("attachments"), list) else []
+        if not raw_text and not raw_attachments:
+            raise ValueError("Prompt text or media attachment is required")
+        if len(raw_text) > 32000:
+            raise ValueError("Prompt text exceeds maximum length (32000 chars)")
+
+        validated_attachments = self._validate_attachments(raw_attachments)
+        tab_ctx = params.get("tabContext")
+        composed = self._compose_tab_context_prompt(
+            raw_text,
+            tab_ctx,
+            has_attachments=bool(validated_attachments),
+        )
+
+        target_id = str(params.get("conversationId") or "").strip()
+        model = str(params.get("model") or "").strip()
+        project_id = str(params.get("projectId") or "").strip()
+
+        if not target_id or target_id == "__new__":
+            return self._start_new_conversation_rpc(
+                hub,
+                composed,
+                model,
+                project_id,
+                validated_attachments,
+            )
+
+        if not UUID_RE.match(target_id):
+            raise ValueError("Invalid target conversation UUID")
+
+        run_state = "RUN_STATE_IDLE"
+        not_found = False
+        try:
+            live_conv = self._post_conversation_rpc(hub, "GetConversation", {"conversationId": target_id})
+            run_state = str((live_conv.get("state") or {}).get("runState") or "RUN_STATE_IDLE")
+        except urllib.error.HTTPError as exc:
+            if self._is_conversation_not_found(exc):
+                not_found = True
+        except Exception:
+            run_state = "RUN_STATE_IDLE"
+
+        tr_path = os.path.join(
+            self._ag_dir,
+            "brain",
+            target_id,
+            ".system_generated",
+            "logs",
+            "transcript.jsonl",
+        )
+        if not_found or (not os.path.isfile(tr_path) and run_state != "RUN_STATE_RUNNING"):
+            if not not_found:
+                try:
+                    self._post_conversation_rpc(hub, "DeleteConversation", {"conversationId": target_id})
+                except Exception:
+                    pass
+            self._cleanup_deleted_conversation(target_id)
+            return self._start_new_conversation_rpc(
+                hub,
+                composed,
+                model,
+                project_id,
+                validated_attachments,
+            )
+
+        if not os.path.isfile(self._agentapi_bin):
+            raise RuntimeError("Antigravity agentapi binary not found")
+
+        saved_attachments = self._write_validated_attachments(target_id, validated_attachments)
+        outbound_message, queued_path = self._build_outbound_panel_message(
+            target_id,
+            raw_text,
+            composed,
+            tab_ctx,
+            run_state,
+            saved_attachments,
+        )
+        self._deliver_agentapi_message(hub, target_id, outbound_message, queued_path, saved_attachments)
+
+        return {
+            "conversationId": target_id,
+            "created": False,
+            "model": model,
+            "attachments": [
+                {
+                    "id": a["id"],
+                    "name": a["name"],
+                    "mimeType": a["mimeType"],
+                    "sizeBytes": a["sizeBytes"],
+                    "isImage": a["isImage"],
+                }
+                for a in saved_attachments
+            ],
+        }
+
+    def _queue_pending_user_message(
+        self,
+        conversation_id: str,
+        text: str,
+        attachments: list[dict[str, Any]] | None = None,
+    ) -> str:
+        if not UUID_RE.match(conversation_id):
+            raise ValueError("Invalid conversation UUID for message queue")
+        if os.path.islink(self._pending_msg_root):
+            raise RuntimeError("Refusing to write to symlinked pending-messages root")
+        os.makedirs(self._pending_msg_root, mode=0o700, exist_ok=True)
+        os.chmod(self._pending_msg_root, 0o700)
+
+        conv_dir = os.path.join(self._pending_msg_root, conversation_id)
+        if os.path.islink(conv_dir):
+            raise RuntimeError("Refusing to write to symlinked conversation queue directory")
+        os.makedirs(conv_dir, mode=0o700, exist_ok=True)
+        os.chmod(conv_dir, 0o700)
+
+        stem = f"{time.time_ns()}_{secrets.token_hex(4)}"
+        tmp_path = os.path.join(conv_dir, f".tmp_{stem}.json")
+        final_path = os.path.join(conv_dir, f"{stem}.json")
+        payload = json.dumps(
+            {
+                "text": text,
+                "attachments": [
+                    {"id": a["id"], "name": a["name"], "mimeType": a["mimeType"]}
+                    for a in (attachments or [])
+                ],
+                "ts": time.time(),
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(payload)
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, final_path)
+        except Exception:
+            self._unlink_quiet(tmp_path)
+            raise
+        return final_path
+
+    @staticmethod
+    def _unlink_quiet(path: str) -> None:
+        try:
+            if path:
+                os.unlink(path)
+        except OSError:
+            pass
+
+    @staticmethod
+    def open_desktop_app() -> dict[str, Any]:
+        candidates = [
+            "/Applications/Antigravity.app",
+            os.path.join(os.path.expanduser("~"), "Applications", "Antigravity.app"),
+        ]
+        for app_path in candidates:
+            if os.path.exists(app_path):
+                subprocess.run(["/usr/bin/open", "-a", app_path], check=False, timeout=5)
+                return {"opened": True}
+        proc = subprocess.run(
+            ["/usr/bin/open", "-b", "com.google.antigravity"],
+            capture_output=True,
+            check=False,
+            timeout=5,
+        )
+        if proc.returncode == 0:
+            return {"opened": True}
+        raise RuntimeError("Google Antigravity.app was not found in /Applications or ~/Applications")
+
+    def _discover_verified_hub(self) -> dict[str, Any] | None:
+        now = time.time()
+        with self._hub_cache_lock:
+            cached = self._hub_cache
+        if cached is not None:
+            cached_at, c_pid, c_bsec, c_busec, c_hub = cached
+            if (now - cached_at) < HUB_CACHE_TTL_SECONDS:
+                snap = self._kernel.inspect_process(c_pid)
+                if (
+                    snap is not None
+                    and snap.uid == os.getuid()
+                    and snap.birth_sec == c_bsec
+                    and snap.birth_usec == c_busec
+                ):
+                    return dict(c_hub)
+
+        daemon_dir = os.path.join(self._ag_dir, "daemon")
+        if not os.path.isdir(daemon_dir):
+            return None
+
+        candidates = sorted(
+            glob.glob(os.path.join(daemon_dir, "hub_*.json")),
+            key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0,
+            reverse=True,
+        )
+        try:
+            policy = self._guard.load_policy()
+        except Exception:
+            return None
+
+        allowed_parents = {os.path.realpath(p) for p in policy.get("allowed_parent_paths", []) if p}
+        if not allowed_parents:
+            return None
+        team_id = str(policy.get("required_team_id") or "").strip()
+        if not team_id:
+            return None
+
+        for hub_file in candidates:
+            try:
+                with open(hub_file, "r", encoding="utf-8") as handle:
+                    data = json.load(handle)
+                pid = int(data.get("pid") or 0)
+                port = int(data.get("httpPort") or 0)
+                csrf = str(data.get("csrfToken") or "").strip()
+                if pid <= 1 or not (1024 <= port <= 65535) or not csrf:
+                    continue
+
+                snap = self._kernel.inspect_process(pid)
+                if snap is None or snap.uid != os.getuid():
+                    continue
+                if snap.executable not in allowed_parents:
+                    continue
+                sig_ok, _ = self._codesign.verify(snap.executable, team_id)
+                if not sig_ok:
+                    continue
+                resolved_hub = {"pid": pid, "httpPort": port, "csrfToken": csrf}
+                with self._hub_cache_lock:
+                    self._hub_cache = (time.time(), pid, snap.birth_sec, snap.birth_usec, resolved_hub)
+                return dict(resolved_hub)
+            except Exception:
+                continue
+        return None
+
+    @staticmethod
+    def _post_conversation_rpc(hub: dict[str, Any], method: str, payload: dict[str, Any]) -> dict[str, Any]:
+        url = f"http://127.0.0.1:{hub['httpPort']}/product.v1.ConversationService/{method}"
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Connect-Protocol-Version": "1",
+                "x-antigravity-csrf-token": str(hub["csrfToken"]),
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def _load_projects_map(self) -> dict[str, dict[str, str]]:
+        out: dict[str, dict[str, str]] = {}
+        if not os.path.isdir(self._projects_dir):
+            return out
+        for fn in os.listdir(self._projects_dir):
+            if not fn.endswith(".json"):
+                continue
+            fp = os.path.join(self._projects_dir, fn)
+            try:
+                with open(fp, "r", encoding="utf-8") as handle:
+                    data = json.load(handle)
+                pid = str(data.get("id") or "").strip()
+                name = str(data.get("name") or "").strip()
+                if UUID_RE.match(pid) and name:
+                    out[pid] = {"id": pid, "name": name}
+            except Exception:
+                continue
+        return out
+
+    @classmethod
+    def _summarize_tool_call(cls, call: dict[str, Any]) -> str:
+        raw_name = str(call.get("name") or "").strip()
+        if not raw_name or raw_name in ("update_steps", "update_focus"):
+            return ""
+        args = cls._decode_transcript_args(call.get("args") or call.get("arguments"))
+
+        if raw_name == "call_mcp_tool":
+            tname = str(args.get("ToolName") or "").strip()
+            targs = cls._decode_transcript_args(args.get("Arguments"))
+        elif "chrome_" in raw_name:
+            tname = raw_name[raw_name.find("chrome_") :]
+            targs = args
+        else:
+            tname = raw_name
+            targs = args
+
+        if tname in ("chrome_detach", "update_steps", "update_focus"):
+            return ""
+
+        static_labels = {
+            "chrome_status": "Checked browser status",
+            "chrome_list_tabs": "Checked open tabs",
+            "chrome_group_tabs": "Updated tab group",
+            "chrome_activate_tab": "Switched tab",
+            "chrome_close_tab": "Closed tab",
+            "chrome_read_page": "Read page",
+            "chrome_get_page_text": "Read page text",
+            "chrome_click": "Clicked element",
+            "chrome_move_cursor": "Moved cursor",
+            "chrome_drag": "Dragged element",
+            "chrome_type": "Typed into field",
+            "chrome_select_option": "Selected option",
+            "chrome_scroll": "Scrolled page",
+            "chrome_wait_for": "Waited for page",
+            "chrome_screenshot": "Captured screenshot",
+            "chrome_eval": "Inspected frame",
+            "chrome_read_console": "Read console",
+            "chrome_handle_dialog": "Handled dialog",
+            "chrome_cdp": "Ran browser command",
+            "read_file": "Read file",
+            "edit_file": "Edited file",
+            "write_file": "Wrote file",
+            "run_command": "Ran command",
+            "search_web": "Searched web",
+        }
+        if tname in ("chrome_open_tab", "chrome_navigate"):
+            raw_url = str(targs.get("url") or "").strip()
+            if raw_url == "reload":
+                return "Reloaded page"
+            host = urllib.parse.urlparse(raw_url).hostname or raw_url[:36]
+            verb = "Opened" if tname == "chrome_open_tab" else "Navigated to"
+            return f"{verb} {host}" if host else f"{verb} page"
+        if tname == "chrome_find":
+            query = str(targs.get("query") or "").strip()
+            return f'Searched for "{query[:28]}"' if query else "Searched elements"
+        if tname == "chrome_press_key":
+            key = str(targs.get("key") or "").strip()
+            return f"Pressed {key[:16]}" if key else "Pressed key"
+        return static_labels.get(tname, f"Used {tname[:28]}")
+
+    @staticmethod
+    def _new_assistant_turn(ts: str = "") -> dict[str, Any]:
+        return {
+            "segments": [],
+            "steps": [],
+            "actionCount": 0,
+            "concluded": False,
+            "ts": ts,
+        }
+
+    @staticmethod
+    def _finalize_assistant_turn(turn: dict[str, Any] | None, is_live: bool) -> dict[str, Any] | None:
+        if not turn:
+            return None
+        segments: list[dict[str, Any]] = turn["segments"]
+        steps: list[dict[str, Any]] = list(turn["steps"])
+        action_count = int(turn["actionCount"])
+
+        if is_live:
+            live_note = segments[-1]["text"][:1200] if segments else ""
+            if not live_note and not steps:
+                return None
+            return {
+                "role": "assistant",
+                "text": "",
+                "liveNote": live_note,
+                "steps": steps[-24:],
+                "actionCount": action_count,
+                "pending": True,
+                "ts": turn["ts"],
+            }
+
+        trailing_final: list[str] = []
+        for seg in reversed(segments):
+            if not seg["hasTools"]:
+                trailing_final.append(seg["text"])
+            else:
+                break
+        trailing_final.reverse()
+
+        if trailing_final:
+            final_text = "\n\n".join(trailing_final)
+        elif segments:
+            final_text = segments[-1]["text"]
+            for idx in range(len(steps) - 1, -1, -1):
+                if steps[idx].get("kind") == "note" and steps[idx].get("text") == final_text[:600]:
+                    steps.pop(idx)
+                    break
+        else:
+            final_text = ""
+
+        if not final_text and not steps:
+            return None
+        return {
+            "role": "assistant",
+            "text": final_text[:8000],
+            "liveNote": "",
+            "steps": steps[-24:],
+            "actionCount": action_count,
+            "pending": False,
+            "ts": turn["ts"],
+        }
+
+    @classmethod
+    def _consume_transcript_step(
+        cls,
+        step: dict[str, Any],
+        messages: list[dict[str, Any]],
+        current_turn: dict[str, Any] | None,
+        active_step: str,
+        detected_model: str,
+    ) -> tuple[dict[str, Any] | None, str, str]:
+        stype = step.get("type")
+        created_at = str(step.get("created_at") or "")
+        content = step.get("content")
+
+        if stype == "USER_INPUT" and isinstance(content, str):
+            text, step_attachments = cls._extract_user_turn(content, step.get("media"))
+            if text or step_attachments:
+                flushed = cls._finalize_assistant_turn(current_turn, is_live=False)
+                if flushed:
+                    messages.append(flushed)
+                current_turn = None
+                messages.append(
+                    {
+                        "role": "user",
+                        "text": text[:4000],
+                        "attachments": step_attachments,
+                        "ts": created_at,
+                    }
+                )
+                active_step = "Thinking..."
+            return (current_turn, active_step, detected_model)
+
+        if stype == "SYSTEM_MESSAGE" and isinstance(content, str) and PANEL_MSG_MARKER in content:
+            after = content.split(PANEL_MSG_MARKER, 1)[1].strip()
+            after = re.sub(
+                r"<ATTACHMENT_INSTRUCTION>.*?</ATTACHMENT_INSTRUCTION>",
+                "",
+                after,
+                flags=re.DOTALL,
+            )
+            after = re.sub(r"</?[A-Z_]+>", "", after).strip()
+            display_text, step_attachments = cls._extract_user_turn(after)
+            if display_text or step_attachments:
+                flushed = cls._finalize_assistant_turn(current_turn, is_live=False)
+                if flushed:
+                    messages.append(flushed)
+                current_turn = None
+                messages.append(
+                    {
+                        "role": "user",
+                        "text": display_text[:4000],
+                        "attachments": step_attachments,
+                        "ts": created_at,
+                    }
+                )
+                active_step = "Thinking..."
+            return (current_turn, active_step, detected_model)
+
+        if stype == "PLANNER_RESPONSE":
+            if current_turn is None:
+                current_turn = cls._new_assistant_turn(created_at)
+            elif created_at:
+                current_turn["ts"] = created_at
+
+            step_model = str(step.get("model") or "").strip()
+            if step_model:
+                detected_model = step_model
+
+            tool_calls = step.get("tool_calls")
+            has_tools = isinstance(tool_calls, list) and len(tool_calls) > 0
+            clean_text = content.strip()[:8000] if isinstance(content, str) else ""
+
+            if has_tools:
+                current_turn["concluded"] = False
+                if clean_text:
+                    current_turn["segments"].append(
+                        {"text": clean_text, "hasTools": True, "ts": created_at}
+                    )
+                    current_turn["steps"].append({"kind": "note", "text": clean_text[:600]})
+                for call in tool_calls:
+                    if not isinstance(call, dict):
+                        continue
+                    label = cls._summarize_tool_call(call)
+                    if label:
+                        current_turn["actionCount"] += 1
+                        current_turn["steps"].append({"kind": "tool", "text": label})
+                        active_step = label
+            else:
+                current_turn["concluded"] = True
+                active_step = ""
+                if clean_text:
+                    current_turn["segments"].append(
+                        {"text": clean_text, "hasTools": False, "ts": created_at}
+                    )
+        return (current_turn, active_step, detected_model)
+
+    def _read_transcript_tail(
+        self,
+        conversation_id: str,
+        is_running: bool = False,
+        max_messages: int = 40,
+    ) -> tuple[list[dict[str, Any]], str, str]:
+        transcript_path = os.path.join(
+            self._ag_dir,
+            "brain",
+            conversation_id,
+            ".system_generated",
+            "logs",
+            "transcript.jsonl",
+        )
+        if not os.path.isfile(transcript_path):
+            return ([], "", "")
+
+        messages: list[dict[str, Any]] = []
+        current_turn: dict[str, Any] | None = None
+        active_step = ""
+        detected_model = ""
+
+        try:
+            size = os.path.getsize(transcript_path)
+            with open(transcript_path, "rb") as handle:
+                if size > 524288:
+                    handle.seek(size - 524288)
+                    handle.readline()
+                raw_lines = handle.read().decode("utf-8", errors="replace").splitlines()
+
+            for line in raw_lines:
+                if not line.strip():
+                    continue
+                try:
+                    step = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(step, dict):
+                    current_turn, active_step, detected_model = self._consume_transcript_step(
+                        step,
+                        messages,
+                        current_turn,
+                        active_step,
+                        detected_model,
+                    )
+        except OSError:
+            return ([], "", "")
+
+        if current_turn is not None:
+            is_live = bool(is_running and not current_turn["concluded"])
+            flushed = self._finalize_assistant_turn(current_turn, is_live=is_live)
+            if flushed:
+                messages.append(flushed)
+
+        trimmed = messages[-max_messages:]
+        bounded_rev: list[dict[str, Any]] = []
+        used_bytes = 0
+        for item in reversed(trimmed):
+            item_bytes = len(json.dumps(item, separators=(",", ":")).encode("utf-8"))
+            if bounded_rev and used_bytes + item_bytes > MAX_TRANSCRIPT_TAIL_BYTES:
+                break
+            if item_bytes > MAX_TRANSCRIPT_TAIL_BYTES:
+                clipped = dict(item)
+                clipped["text"] = str(item.get("text") or "")[:2000]
+                bounded_rev.append(clipped)
+                break
+            bounded_rev.append(item)
+            used_bytes += item_bytes
+        bounded_rev.reverse()
+
+        return (bounded_rev, active_step, detected_model)
+
+    @classmethod
+    def _extract_user_turn(
+        cls,
+        raw_content: str,
+        raw_media: Any = None,
+    ) -> tuple[str, list[dict[str, Any]]]:
+        text = cls._extract_clean_user_text(raw_content)
+        attachments: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+
+        # 1. Native Antigravity Desktop media array (`[{"mime_type": "...", "uri": ".../.user_uploaded/media_..."}]`)
+        if isinstance(raw_media, list):
+            for item in raw_media:
+                if not isinstance(item, dict):
+                    continue
+                uri = urllib.parse.unquote(str(item.get("uri") or "").replace("file://", "").strip())
+                mid = os.path.basename(uri)
+                if not MEDIA_FILENAME_RE.match(mid) or mid in seen_ids:
+                    continue
+                seen_ids.add(mid)
+                _, ext = os.path.splitext(mid.lower())
+                mime = str(
+                    item.get("mime_type")
+                    or KNOWN_MIME_BY_EXT.get(ext)
+                    or mimetypes.guess_type(mid)[0]
+                    or "application/octet-stream"
+                )
+                attachments.append(
+                    {
+                        "id": mid,
+                        "name": mid,
+                        "mimeType": mime,
+                        "isImage": ext in PREVIEWABLE_IMAGE_EXTS,
+                    }
+                )
+
+        # 2. Chrome Side Panel `[Attached: name](file:///.../.user_uploaded/media_...)` links
+        if text:
+            for disp_name, fpath in ATTACHED_LINK_RE.findall(text):
+                mid = os.path.basename(urllib.parse.unquote(fpath.strip()))
+                if not MEDIA_FILENAME_RE.match(mid) or mid in seen_ids:
+                    continue
+                seen_ids.add(mid)
+                _, ext = os.path.splitext(mid.lower())
+                mime = (
+                    KNOWN_MIME_BY_EXT.get(ext)
+                    or mimetypes.guess_type(mid)[0]
+                    or "application/octet-stream"
+                )
+                attachments.append(
+                    {
+                        "id": mid,
+                        "name": disp_name.strip() or mid,
+                        "mimeType": mime,
+                        "isImage": ext in PREVIEWABLE_IMAGE_EXTS,
+                    }
+                )
+            text = ATTACHED_LINK_RE.sub("", text).strip()
+
+        return (text, attachments)
+
+    @staticmethod
+    def _extract_clean_user_text(raw_content: str) -> str:
+        match = USER_REQ_RE.search(raw_content)
+        extracted = match.group(1).strip() if match else raw_content.strip()
+        if extracted.startswith("[CONTINUITY HANDOFF") or ("<CONTEXT_SUMMARY>" in raw_content and not match):
+            return ""
+        extracted = re.sub(
+            r"\s*<ATTACHMENT_INSTRUCTION>.*?</ATTACHMENT_INSTRUCTION>\s*",
+            "\n\n",
+            extracted,
+            flags=re.DOTALL,
+        ).strip()
+        return AntigravityHubClient._strip_tab_header(extracted)
+
+    @staticmethod
+    def _strip_tab_header(text: str) -> str:
+        if text.startswith("[Active Chrome Tab #"):
+            parts = text.split("\n\n", 1)
+            return parts[1].strip() if len(parts) == 2 else ""
+        return text.strip()
+
+
+class NativeMessagingPipe:
+    """Framing codec for Chrome Native Messaging 32-bit little-endian length-prefixed stdio."""
+
+    def __init__(self) -> None:
+        self._write_lock = threading.Lock()
+
+    def send(self, payload: dict[str, Any]) -> None:
+        encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        if len(encoded) > MAX_HOST_TO_CHROME_BYTES:
+            raise ValueError(
+                f"Native Messaging frame ({len(encoded)} bytes) exceeds Chrome 1 MiB host-to-extension limit"
+            )
+        header = struct.pack("<I", len(encoded))
+        with self._write_lock:
+            sys.stdout.buffer.write(header)
+            sys.stdout.buffer.write(encoded)
+            sys.stdout.buffer.flush()
+
+    def read_next(self) -> dict[str, Any] | None:
+        header = self._read_exact(4)
+        if len(header) < 4:
+            return None
+        (size,) = struct.unpack("<I", header)
+        if size == 0 or size > MAX_CHROME_FRAME_BYTES:
+            raise ValueError(f"Invalid Chrome Native Messaging frame size: {size}")
+        raw = self._read_exact(size)
+        if len(raw) < size:
+            return None
+        parsed = json.loads(raw.decode("utf-8"))
+        return parsed if isinstance(parsed, dict) else None
+
+    @staticmethod
+    def _read_exact(count: int) -> bytes:
+        parts: list[bytes] = []
+        remaining = count
+        stream = sys.stdin.buffer
+        while remaining > 0:
+            chunk = stream.read(remaining)
+            if not chunk:
+                return b""
+            parts.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(parts)
+
+
+class NativeBridgeBroker:
+    """Multiplexes verified local MCP socket clients and Side Panel host RPCs."""
+
+    def __init__(self, runtime_dir: str) -> None:
+        self._runtime_dir = runtime_dir
+        self._sock_path = os.path.join(runtime_dir, "bridge.sock")
+        self._lock_path = os.path.join(runtime_dir, "bridge.lock")
+        self._logger = RotatingAuditLogger(os.path.join(runtime_dir, "native-host.log"))
+        self._kernel = DarwinKernelInspector()
+        self._codesign = CodeSignatureVerifier()
+        self._guard = PeerSecurityGuard(
+            policy_path=os.path.join(runtime_dir, "policy.json"),
+            token_path=os.path.join(runtime_dir, "secret.token"),
+            kernel=self._kernel,
+            codesign=self._codesign,
+        )
+        self._hub_client = AntigravityHubClient(
+            kernel=self._kernel,
+            codesign=self._codesign,
+            guard=self._guard,
+        )
+        self._chrome = NativeMessagingPipe()
+
+        self._client_slots = threading.BoundedSemaphore(MAX_CONCURRENT_CLIENTS)
+        self._pending_lock = threading.Lock()
+        self._pending: dict[str, dict[str, Any]] = {}
+        self._seq = 0
+
+        self._lock_fd: int | None = None
+        self._srv_sock: socket.socket | None = None
+        self._sock_inode: int | None = None
+        self._shutdown_lock = threading.Lock()
+        self._stopping = False
+
+    def _acquire_broker_lock(self) -> bool:
+        fd = os.open(self._lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            os.chmod(self._lock_path, 0o600)
+        except OSError:
+            pass
+        for _ in range(15):
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self._lock_fd = fd
+                return True
+            except BlockingIOError:
+                time.sleep(0.1)
+        os.close(fd)
+        return False
+
+    def run(self) -> None:
+        os.makedirs(self._runtime_dir, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(self._runtime_dir, 0o700)
+        except OSError:
+            pass
+
+        if not self._acquire_broker_lock():
+            self._logger.write("Another NativeBridgeBroker instance holds bridge.lock; exiting")
+            return
+
+        signal.signal(signal.SIGTERM, lambda *_: self.shutdown(0))
+        signal.signal(signal.SIGINT, lambda *_: self.shutdown(0))
+
+        try:
+            os.unlink(self._sock_path)
+        except FileNotFoundError:
+            pass
+
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        prev_umask = os.umask(0o177)
+        try:
+            srv.bind(self._sock_path)
+        finally:
+            os.umask(prev_umask)
+        os.chmod(self._sock_path, 0o600)
+
+        self._sock_inode = os.stat(self._sock_path).st_ino
+        srv.listen(16)
+        self._srv_sock = srv
+        self._logger.write(f"Native broker v3.5.0 listening on {self._sock_path}")
+
+        self._hub_client.warm_caches_async()
+        threading.Thread(target=self._accept_loop, args=(srv,), daemon=True).start()
+        threading.Thread(target=self._heartbeat_loop, daemon=True).start()
+
+        try:
+            self._chrome_read_loop()
+        except Exception as exc:
+            self._logger.write(f"Chrome read loop terminated: {exc}")
+        finally:
+            self.shutdown(0)
+
+    def shutdown(self, exit_code: int = 0) -> None:
+        with self._shutdown_lock:
+            if self._stopping:
+                return
+            self._stopping = True
+        try:
+            if self._srv_sock is not None:
+                self._srv_sock.close()
+        except OSError:
+            pass
+        try:
+            if self._sock_inode is not None and os.stat(self._sock_path).st_ino == self._sock_inode:
+                os.unlink(self._sock_path)
+        except OSError:
+            pass
+        try:
+            if self._lock_fd is not None:
+                fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+                os.close(self._lock_fd)
+                self._lock_fd = None
+        except OSError:
+            pass
+        self._logger.write("Native broker exited cleanly")
+        os._exit(exit_code)
+
+    def _accept_loop(self, srv: socket.socket) -> None:
+        while not self._stopping:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                if self._stopping:
+                    break
+                continue
+
+            if not self._client_slots.acquire(blocking=False):
+                try:
+                    self._send_socket_json(conn, {"type": "auth_err", "error": "Too many concurrent clients"})
+                    conn.close()
+                except OSError:
+                    pass
+                continue
+
+            threading.Thread(target=self._serve_client, args=(conn,), daemon=True).start()
+
+    @staticmethod
+    def _parse_timeout_seconds(raw_timeout: Any) -> float:
+        try:
+            parsed = float(raw_timeout) if raw_timeout is not None else 45000.0
+            if parsed != parsed:
+                parsed = 45000.0
+        except (TypeError, ValueError):
+            parsed = 45000.0
+        return max(1.0, min(parsed / 1000.0, 120.0))
+
+    def _forward_client_action(
+        self,
+        conn: socket.socket,
+        write_lock: threading.Lock,
+        msg: dict[str, Any],
+        release_inflight: Any,
+    ) -> None:
+        client_req_id = msg.get("id")
+        timeout_s = self._parse_timeout_seconds(msg.get("timeoutMs"))
+
+        with self._pending_lock:
+            self._seq += 1
+            internal_id = f"b_{self._seq}_{int(time.time() * 1000)}"
+            timer = threading.Timer(timeout_s, self._expire_request, args=(internal_id, timeout_s))
+            timer.daemon = True
+            self._pending[internal_id] = {
+                "conn": conn,
+                "write_lock": write_lock,
+                "client_req_id": client_req_id,
+                "timer": timer,
+                "on_done": release_inflight,
+            }
+            timer.start()
+
+        action_name = msg["action"]
+        req_params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        source_cid, source_title = self._hub_client.detect_active_browser_caller(action_name, req_params)
+        try:
+            self._chrome.send(
+                {
+                    "id": internal_id,
+                    "action": action_name,
+                    "params": req_params,
+                    "sourceConversationId": source_cid,
+                    "sourceConversationTitle": source_title,
+                }
+            )
+        except Exception as send_exc:
+            with self._pending_lock:
+                failed_entry = self._pending.pop(internal_id, None)
+            if failed_entry:
+                failed_entry["timer"].cancel()
+                failed_entry["on_done"]()
+            self._send_socket_json(
+                conn,
+                {"type": "res", "id": client_req_id, "ok": False, "error": str(send_exc)},
+                write_lock,
+            )
+
+    def _handle_client_frame(
+        self,
+        conn: socket.socket,
+        write_lock: threading.Lock,
+        snap: ProcessSnapshot,
+        authenticated: bool,
+        msg: dict[str, Any],
+        try_acquire_inflight: Any,
+        release_inflight: Any,
+    ) -> tuple[bool, bool]:
+        if not authenticated:
+            if msg.get("type") != "auth":
+                self._send_socket_json(conn, {"type": "auth_err", "error": "Expected auth frame"}, write_lock)
+                return (False, True)
+            tok_ok, tok_reason = self._guard.verify_token_and_recheck_birth(str(msg.get("token", "")), snap)
+            if not tok_ok:
+                self._logger.write(f"REJECTED auth pid={snap.pid}: {tok_reason}")
+                self._send_socket_json(conn, {"type": "auth_err", "error": tok_reason}, write_lock)
+                return (False, True)
+            conn.settimeout(None)
+            self._logger.write(f"Accepted verified client pid={snap.pid} ppid={snap.ppid}")
+            self._send_socket_json(conn, {"type": "auth_ok", "pid": os.getpid()}, write_lock)
+            return (True, False)
+
+        if msg.get("type") == "ping":
+            self._send_socket_json(conn, {"type": "pong", "ts": int(time.time() * 1000)}, write_lock)
+            return (True, False)
+
+        if msg.get("type") == "req" and isinstance(msg.get("action"), str):
+            if not try_acquire_inflight():
+                self._send_socket_json(
+                    conn,
+                    {
+                        "type": "res",
+                        "id": msg.get("id"),
+                        "ok": False,
+                        "error": "Too many concurrent in-flight requests",
+                    },
+                    write_lock,
+                )
+                return (True, False)
+            self._forward_client_action(conn, write_lock, msg, release_inflight)
+        return (True, False)
+
+    def _serve_client(self, conn: socket.socket) -> None:
+        write_lock = threading.Lock()
+        peer_pid = -1
+        inflight_count = 0
+        inflight_lock = threading.Lock()
+
+        def try_acquire_inflight() -> bool:
+            nonlocal inflight_count
+            with inflight_lock:
+                if inflight_count >= MAX_INFLIGHT_PER_CLIENT:
+                    return False
+                inflight_count += 1
+                return True
+
+        def release_inflight() -> None:
+            nonlocal inflight_count
+            with inflight_lock:
+                inflight_count = max(0, inflight_count - 1)
+
+        try:
+            ok, reason, snap = self._guard.verify_socket_peer(conn)
+            peer_pid = snap.pid if snap else -1
+            if not ok or snap is None:
+                self._logger.write(f"REJECTED peer pid={peer_pid}: {reason}")
+                self._send_socket_json(
+                    conn,
+                    {"type": "auth_err", "error": f"Peer verification failed: {reason}"},
+                    write_lock,
+                )
+                return
+
+            conn.settimeout(3.0)
+            buf = b""
+            authenticated = False
+
+            while not self._stopping:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+                if len(buf) > MAX_SOCKET_LINE_BYTES:
+                    self._logger.write(f"Client buffer limit exceeded (pid={peer_pid})")
+                    break
+
+                while b"\n" in buf:
+                    raw_line, buf = buf.split(b"\n", 1)
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        msg = json.loads(line)
+                    except json.JSONDecodeError:
+                        return
+                    if not isinstance(msg, dict):
+                        return
+                    authenticated, should_close = self._handle_client_frame(
+                        conn,
+                        write_lock,
+                        snap,
+                        authenticated,
+                        msg,
+                        try_acquire_inflight,
+                        release_inflight,
+                    )
+                    if should_close:
+                        return
+        except socket.timeout:
+            self._logger.write(f"Client handshake timed out (pid={peer_pid})")
+        except Exception as exc:
+            self._logger.write(f"Client session error (pid={peer_pid}): {exc}")
+        finally:
+            with self._pending_lock:
+                stale_ids = [k for k, v in self._pending.items() if v["conn"] is conn]
+                for k in stale_ids:
+                    entry = self._pending.pop(k, None)
+                    if entry:
+                        entry["timer"].cancel()
+            try:
+                conn.close()
+            except OSError:
+                pass
+            self._client_slots.release()
+
+    def _expire_request(self, internal_id: str, timeout_s: float) -> None:
+        with self._pending_lock:
+            entry = self._pending.pop(internal_id, None)
+        if entry is None:
+            return
+        entry["on_done"]()
+        self._send_socket_json(
+            entry["conn"],
+            {
+                "type": "res",
+                "id": entry["client_req_id"],
+                "ok": False,
+                "error": f"Chrome extension timed out after {int(timeout_s * 1000)}ms",
+            },
+            entry["write_lock"],
+        )
+
+    def _handle_extension_host_rpc(self, msg: dict[str, Any]) -> None:
+        req_id = str(msg.get("id") or "")
+        method = str(msg.get("method") or "")
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        if not req_id or not method:
+            return
+        try:
+            result = self._hub_client.dispatch(method, params)
+            self._chrome.send({"type": "host_res", "id": req_id, "ok": True, "result": result})
+        except Exception as exc:
+            try:
+                self._chrome.send(
+                    {
+                        "type": "host_res",
+                        "id": req_id,
+                        "ok": False,
+                        "error": str(exc)[:2000],
+                    }
+                )
+            except Exception:
+                pass
+
+    def _chrome_read_loop(self) -> None:
+        while not self._stopping:
+            msg = self._chrome.read_next()
+            if msg is None:
+                break
+            if msg.get("type") == "pong":
+                continue
+
+            if msg.get("type") == "host_req":
+                threading.Thread(
+                    target=self._handle_extension_host_rpc,
+                    args=(msg,),
+                    daemon=True,
+                ).start()
+                continue
+
+            internal_id = msg.get("id")
+            if not isinstance(internal_id, str):
+                continue
+            with self._pending_lock:
+                entry = self._pending.pop(internal_id, None)
+            if entry is None:
+                continue
+            entry["timer"].cancel()
+            entry["on_done"]()
+            self._send_socket_json(
+                entry["conn"],
+                {
+                    "type": "res",
+                    "id": entry["client_req_id"],
+                    "ok": bool(msg.get("ok")),
+                    "result": msg.get("result"),
+                    "error": msg.get("error"),
+                },
+                entry["write_lock"],
+            )
+
+    def _heartbeat_loop(self) -> None:
+        while not self._stopping:
+            time.sleep(25)
+            if self._stopping:
+                break
+            try:
+                self._chrome.send({"type": "ping", "ts": int(time.time() * 1000)})
+            except Exception:
+                self.shutdown(0)
+
+    @staticmethod
+    def _send_socket_json(
+        conn: socket.socket,
+        payload: dict[str, Any],
+        lock: threading.Lock | None = None,
+    ) -> None:
+        frame = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        try:
+            if lock is not None:
+                with lock:
+                    conn.sendall(frame)
+            else:
+                conn.sendall(frame)
+        except OSError:
+            pass
+
+
+def main() -> None:
+    runtime_dir = os.path.join(os.path.expanduser("~"), ".gemini", "chrome-bridge")
+    broker = NativeBridgeBroker(runtime_dir)
+    broker.run()
+
+
+if __name__ == "__main__":
+    main()

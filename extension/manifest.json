@@ -1,0 +1,73 @@
+{
+  "manifest_version": 3,
+  "name": "Antigravity",
+  "short_name": "Antigravity",
+  "version": "3.5.0",
+  "description": "1:1 Conversation Tab Groups, real Antigravity models, live Gemini Sapphire cursor/HUD, and hardened Native Messaging for Google Antigravity.",
+  "minimum_chrome_version": "116",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA25kAinhs5h/XTtKcMyq6CyWIPbIP9V9uVWS0wmBFL0h2sX19/MEAAe3LQ+DsQYqew9WYf1lePp+IuAxruP9LJDWwJwYDIe9MMTMKOM5ns7eY4y7ZLjPYDcPtWOBRr+eJ22hLydhRnCr2XSfCtree+WdXV312Wv0ttSKr7ZjhBkOrJUjU/HolKRex3UPrX7PJ/Sc/WVV1BiDeJN1xyPGWbWpJ6yg22N5YV9SA2FPpH7aPXoSrs5wHOZdSO9rtk8P2b801P1XtOcTvHNRy0mraW8qRd18THDHc3ClSDA7t2XDAaqIAuliWITIT4q6z0kiEaGzqKigcvHlOFh/W3zUlgwIDAQAB",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "action": {
+    "default_title": "Antigravity (⌘E)",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "side_panel": {
+    "default_path": "sidepanel/sidepanel.html"
+  },
+  "background": {
+    "service_worker": "background/main.js",
+    "type": "module"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; img-src 'self' https: http: data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none';"
+  },
+  "permissions": [
+    "tabs",
+    "tabGroups",
+    "sidePanel",
+    "scripting",
+    "debugger",
+    "nativeMessaging",
+    "alarms",
+    "storage",
+    "clipboardRead",
+    "clipboardWrite"
+  ],
+  "host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "commands": {
+    "toggle-side-panel": {
+      "suggested_key": {
+        "default": "Ctrl+E",
+        "mac": "Command+E"
+      },
+      "description": "Toggle Antigravity side panel and group tab"
+    },
+    "focus-side-panel": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+E",
+        "mac": "Command+Shift+E"
+      },
+      "description": "Focus Antigravity side panel"
+    },
+    "stop-agent": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+X",
+        "mac": "Command+Shift+X"
+      },
+      "description": "Stop Antigravity immediately"
+    }
+  }
+}

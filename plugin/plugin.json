@@ -1,0 +1,7 @@
+{
+  "name": "chrome-bridge",
+  "displayName": "Antigravity for Chrome",
+  "version": "3.5.0",
+  "logo": "assets/logo.svg",
+  "description": "Hardened MV3 Chrome extension with 1:1 Conversation-to-Tab-Group binding, auto-titled blue groups, real Antigravity models, visible user-message hook sync, live Gemini sapphire cursor/HUD, and kernel-verified Native Messaging MCP server."
+}
