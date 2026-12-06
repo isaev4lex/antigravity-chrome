@@ -21,7 +21,7 @@ import os from "node:os";
 import path from "node:path";
 import url from "node:url";
 
-const SERVER_VERSION = "3.5.1";
+const SERVER_VERSION = "3.5.2";
 const RUNTIME_DIR = path.join(os.homedir(), ".gemini", "chrome-bridge");
 const SOCKET_PATH = path.join(RUNTIME_DIR, "bridge.sock");
 const SECRET_TOKEN_PATH = path.join(RUNTIME_DIR, "secret.token");
@@ -540,15 +540,15 @@ const TOOL_DEFINITIONS = [
     name: "chrome_open_tab",
     action: "open_tab",
     description:
-      "Open an http(s) URL in a new Chrome tab strictly INSIDE this conversation's own blue Tab Group (opens quietly in the background by default so the user's active tab and chat composer are never interrupted; auto-creates and titles the blue group if needed).",
+      "Open an http(s) URL strictly in the background inside this conversation's own blue Tab Group (automatically reuses and returns any existing tab in this group that already has the same page open, including across redirects; never switches or interrupts the user's active tab).",
     inputSchema: {
       type: "object",
       properties: {
-        url: { type: "string", description: "http:// or https:// URL to open" },
+        url: { type: "string", description: "http:// or https:// URL to open or reuse in this group" },
         active: {
           type: "boolean",
           description:
-            "Open in the background by default (false) so the user's active tab and chat input are never interrupted. Set true ONLY when the user explicitly asks to switch focus to the new tab.",
+            "Deprecated and ignored: agent tabs always open in the background (active=false) so the user's active tab is never interrupted.",
         },
         group: { type: "boolean", description: "Deprecated (always true under 1:1 conversation tab-group isolation)" },
         waitForLoad: { type: "boolean", description: "Wait for status=complete (default true)" },
@@ -578,12 +578,12 @@ const TOOL_DEFINITIONS = [
     name: "chrome_activate_tab",
     action: "activate_tab",
     description:
-      "Switch focus to a Chrome tab ONLY when the user explicitly asks to bring that tab to the front. Never call this automatically for reading, clicking, typing, or background navigation.",
+      "No-op background readiness check (returns tab metadata with focusPreserved=true and never switches the user's active tab or window focus; all read, click, type, scroll, eval, and screenshot tools operate directly on background tabs).",
     inputSchema: {
       type: "object",
       properties: {
         tabId: { type: "integer", description: "Target Chrome tabId" },
-        focusWindow: { type: "boolean", description: "Also focus the Chrome window (default false)" },
+        focusWindow: { type: "boolean", description: "Deprecated and ignored (window focus is never stolen)" },
       },
       required: ["tabId"],
       additionalProperties: false,

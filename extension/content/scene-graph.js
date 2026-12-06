@@ -1219,14 +1219,18 @@
             })
           );
         } else if (buttonName === "left") {
-          target.dispatchEvent(
-            new MouseEvent("click", {
-              ...baseInit,
-              button: 0,
-              buttons: 0,
-              detail: c,
-            })
-          );
+          if (c === 1 && target instanceof HTMLElement) {
+            target.click();
+          } else {
+            target.dispatchEvent(
+              new MouseEvent("click", {
+                ...baseInit,
+                button: 0,
+                buttons: 0,
+                detail: c,
+              })
+            );
+          }
           if (c === 2) {
             target.dispatchEvent(
               new MouseEvent("dblclick", {

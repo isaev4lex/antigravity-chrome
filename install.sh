@@ -161,7 +161,7 @@ mcp_cfg = {
             "command": node_bin,
             "args": ["${PLUGIN_ROOT}/server/mcp-server.mjs"],
             "env": {
-                "AG_CHROME_BRIDGE_VERSION": "3.5.1",
+                "AG_CHROME_BRIDGE_VERSION": "3.5.2",
                 "NODE_OPTIONS": "",
             },
         }
@@ -235,6 +235,6 @@ if [[ -n "${ANTIGRAVITY_CSRF_TOKEN:-}" && -n "${ANTIGRAVITY_LS_ADDRESS:-}" ]]; t
     "http://${ANTIGRAVITY_LS_ADDRESS}/exa.language_server_pb.LanguageServerService/RefreshMcpServers" >/dev/null 2>&1 || true
 fi
 
-echo "Installed Antigravity for Chrome v3.5.1 at: ${PLUGIN_DIR}"
+echo "Installed Antigravity for Chrome v3.5.2 at: ${PLUGIN_DIR}"
 echo "Load unpacked extension in chrome://extensions from:"
 echo "  ${PLUGIN_DIR}/extension"

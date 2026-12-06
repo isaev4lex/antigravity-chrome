@@ -27,6 +27,7 @@ function sanitizeTabView(tab, authorized) {
   if (authorized) return tab;
   return {
     id: tab.id,
+    openerTabId: typeof tab.openerTabId === "number" ? tab.openerTabId : undefined,
     index: tab.index,
     windowId: tab.windowId,
     groupId: tab.groupId,
@@ -81,6 +82,7 @@ class GroupCapabilityMembrane {
   #wasFormerMemberTab;
   #userGestureTickets = new Map();
   #freshlySpawnedTickets = new Map();
+  #pinnedUserActiveByWindow = new Map();
 
   #rawTabsGet;
   #rawTabsQuery;
@@ -183,6 +185,43 @@ class GroupCapabilityMembrane {
     return Object.freeze({
       authorizeUserGestureTab: (tabId) => {
         this.#grantTicket(this.#userGestureTickets, tabId, 5000);
+      },
+      authorizeAgentPopupTab: (tabId) => {
+        this.#grantTicket(this.#freshlySpawnedTickets, tabId, 15_000);
+      },
+      snapshotUserActiveTab: async (windowId) => {
+        if (typeof windowId !== "number" || windowId <= 0) return;
+        try {
+          const [active] = await this.#rawTabsQuery({ active: true, windowId });
+          if (active && typeof active.id === "number" && active.id > 0) {
+            this.#pinnedUserActiveByWindow.set(windowId, {
+              tabId: active.id,
+              expiresAt: Date.now() + 3000,
+            });
+          }
+        } catch {}
+      },
+      restoreSnapshottedActiveTab: async (windowId, stolenByTabId) => {
+        if (
+          typeof windowId !== "number" ||
+          windowId <= 0 ||
+          typeof stolenByTabId !== "number" ||
+          stolenByTabId <= 0
+        ) {
+          return false;
+        }
+        const pinned = this.#pinnedUserActiveByWindow.get(windowId);
+        if (!pinned || Date.now() > pinned.expiresAt || pinned.tabId === stolenByTabId) {
+          return false;
+        }
+        try {
+          const [curActive] = await this.#rawTabsQuery({ active: true, windowId });
+          if (curActive && curActive.id === stolenByTabId) {
+            await this.#rawTabsUpdate(pinned.tabId, { active: true });
+            return true;
+          }
+        } catch {}
+        return false;
       },
       revokeTabTickets: (tabId) => {
         this.#clearTicket(this.#userGestureTickets, tabId);

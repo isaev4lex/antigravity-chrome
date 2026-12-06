@@ -48,6 +48,7 @@ const BLOCKED_CDP_PREFIXES = [
   "Security.setOverrideCertificateErrors",
   "Page.setDownloadBehavior",
   "Page.setBypassCSP",
+  "Page.bringToFront",
 ];
 
 function parseIpv4Octets(host) {

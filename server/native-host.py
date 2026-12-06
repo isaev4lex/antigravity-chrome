@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Antigravity Chrome Native Messaging Host, Kernel-Verified Unix RPC Broker,
-and Local Antigravity Conversation Bridge (v3.5.1).
+and Local Antigravity Conversation Bridge (v3.5.2).
 
 Security Architecture (OWASP Top 10 Hardened):
 - Zero TCP listeners: Binds only an atomic 0600 Unix domain socket under umask(0177).
@@ -2687,7 +2687,7 @@ class NativeBridgeBroker:
         self._sock_inode = os.stat(self._sock_path).st_ino
         srv.listen(16)
         self._srv_sock = srv
-        self._logger.write(f"Native broker v3.5.1 listening on {self._sock_path}")
+        self._logger.write(f"Native broker v3.5.2 listening on {self._sock_path}")
 
         self._hub_client.warm_caches_async()
         threading.Thread(target=self._accept_loop, args=(srv,), daemon=True).start()

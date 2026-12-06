@@ -152,13 +152,23 @@ export class BrowserActionController {
     this._lastPointerPos = new Map();
     /** @type {Map<number, ReturnType<typeof setTimeout>>} */
     this._hudDecayTimers = new Map();
+    /** @type {Map<number, { requestedBaseKey: string, requestedFullKey: string, landedBaseKey: string, landedFullKey: string }>} */
+    this._tabNavMemory = new Map();
+    /** @type {Map<number, { until: number, conversationId: string, conversationTitle: string }>} */
+    this._automatingTabs = new Map();
 
     chrome.tabs.onRemoved.addListener((tabId) => {
       this._clearHudTimer(tabId);
       this._lastPointerPos.delete(tabId);
+      this._tabNavMemory.delete(tabId);
+      this._automatingTabs.delete(tabId);
       if (this._lastActiveTabId === tabId) {
         this._lastActiveTabId = null;
       }
+    });
+
+    chrome.tabs.onCreated.addListener((newTab) => {
+      this._handlePossibleAgentPopupTab(newTab).catch(() => {});
     });
   }
 
@@ -266,17 +276,11 @@ export class BrowserActionController {
         return await this._actionNavigate(params, caller, reportContext);
       case "activate_tab": {
         const tab = await this._requireGroupedTab(params.tabId, caller, reportContext);
-        if (!tab.active && this._isPanelVisibleInWindow(tab.windowId)) {
-          return {
-            ...BrowserActionController.serializeTab(tab),
-            focusPreservedForSidePanel: true,
-          };
-        }
-        const updated = await chrome.tabs.update(tab.id, { active: true });
-        if (params.focusWindow && updated?.windowId != null) {
-          await chrome.windows.update(updated.windowId, { focused: true });
-        }
-        return BrowserActionController.serializeTab(updated);
+        return {
+          ...BrowserActionController.serializeTab(tab),
+          focusPreserved: true,
+          backgroundReady: true,
+        };
       }
       case "close_tab": {
         const tab = await this._requireGroupedTab(params.tabId, caller, reportContext);
@@ -453,17 +457,33 @@ export class BrowserActionController {
       );
     }
     const safeUrl = this._urlPolicy.validateNavigationTarget(String(params.url || ""));
+    const timeout = Math.min(
+      Math.max(Number(params.timeoutMs) || LIMITS.DEFAULT_NAVIGATION_TIMEOUT_MS, 1000),
+      60_000
+    );
 
     return await this._openTabMutex.runExclusive(caller.conversationId, async () => {
       const existingGid = await this._tabGroups.getGroupIdForConversation(caller.conversationId);
 
       if (existingGid != null) {
         const groupTabs = await chrome.tabs.query({ groupId: existingGid }).catch(() => []);
+        const matchedTab = this._findMatchingGroupedTab(groupTabs, safeUrl);
+        if (matchedTab?.id != null) {
+          reportContext(matchedTab);
+          const readyTab =
+            params.waitForLoad !== false && matchedTab.status === "loading"
+              ? await this._waitForTabComplete(matchedTab.id, timeout)
+              : BrowserActionController.serializeTab(matchedTab);
+          await this._setHudActive(matchedTab.id, "Using open tab");
+          this._scheduleHudIdle(matchedTab.id);
+          return { ...readyTab, reusedExisting: true };
+        }
+
         const reusableBlank =
           groupTabs.find(
             (t) =>
-              t.active &&
               t.id != null &&
+              !t.active &&
               BrowserActionController._isBlankNewTabUrl(t.url || t.pendingUrl || "")
           ) ||
           groupTabs.find(
@@ -473,27 +493,20 @@ export class BrowserActionController {
           );
         if (reusableBlank?.id != null) {
           const reusedId = reusableBlank.id;
-          const updatedBlank = await chrome.tabs.update(reusedId, {
-            url: safeUrl,
-            active: Boolean(reusableBlank.active),
-          });
+          const updatedBlank = await chrome.tabs.update(reusedId, { url: safeUrl });
           reportContext(updatedBlank);
           if (params.waitForLoad !== false) {
-            const timeout = Math.min(
-              Math.max(Number(params.timeoutMs) || LIMITS.DEFAULT_NAVIGATION_TIMEOUT_MS, 1000),
-              60_000
-            );
             const loaded = await this._waitForTabComplete(reusedId, timeout, { waitForNavStart: true });
+            this._recordTabNavigation(reusedId, safeUrl, loaded.url || safeUrl);
             await this._setHudActive(reusedId, `Opened ${UrlAccessPolicy.extractHost(safeUrl)}`);
             this._scheduleHudIdle(reusedId);
             return loaded;
           }
+          this._recordTabNavigation(reusedId, safeUrl, safeUrl);
           return BrowserActionController.serializeTab(await chrome.tabs.get(reusedId));
         }
       }
 
-      // Open new tabs quietly in the background by default (active=false), and NEVER steal focus
-      // when the Chrome Side Panel is open in that window.
       let targetWinId =
         existingGid != null ? this._tabGroups.getBinding(existingGid)?.windowId ?? null : null;
       if (targetWinId == null) {
@@ -502,32 +515,52 @@ export class BrowserActionController {
           .catch(() => []);
         targetWinId = curWinTab?.windowId ?? null;
       }
-      const panelOpen = targetWinId != null && Boolean(this._isPanelVisibleInWindow(targetWinId));
-      const shouldActivate = Boolean(params.active === true && !panelOpen);
 
+      if (targetWinId != null) {
+        await this._enforcer?.snapshotUserActiveTab?.(targetWinId);
+      }
+
+      // Agent tabs ALWAYS open strictly in the background (active: false) so the user's tab is never interrupted.
       const created = await chrome.tabs.create({
         url: safeUrl,
-        active: shouldActivate,
+        active: false,
         ...(targetWinId != null ? { windowId: targetWinId } : {}),
       });
       reportContext(created);
 
+      let attachRes = null;
       if (created.id != null) {
-        await this._tabGroups.attachAgentTabToConversationGroup(created.id, {
+        attachRes = await this._tabGroups.attachAgentTabToConversationGroup(created.id, {
           conversationId: caller.conversationId,
           title: caller.conversationTitle,
         });
+        if (targetWinId != null) {
+          await this._enforcer?.restoreSnapshottedActiveTab?.(targetWinId, created.id);
+        }
       }
 
       if (params.waitForLoad !== false && created.id != null) {
-        const timeout = Math.min(
-          Math.max(Number(params.timeoutMs) || LIMITS.DEFAULT_NAVIGATION_TIMEOUT_MS, 1000),
-          60_000
-        );
         const loaded = await this._waitForTabComplete(created.id, timeout);
+        const dupExisting = await this._deduplicatePostRedirectTab(
+          attachRes?.groupId ?? existingGid,
+          created.id,
+          safeUrl,
+          loaded.url || ""
+        );
+        if (dupExisting) {
+          reportContext(dupExisting);
+          await this._setHudActive(dupExisting.id, "Using open tab");
+          this._scheduleHudIdle(dupExisting.id);
+          return { ...BrowserActionController.serializeTab(dupExisting), reusedExisting: true };
+        }
+        this._recordTabNavigation(created.id, safeUrl, loaded.url || safeUrl);
         await this._setHudActive(created.id, `Opened ${UrlAccessPolicy.extractHost(safeUrl)}`);
         this._scheduleHudIdle(created.id);
         return loaded;
+      }
+
+      if (created.id != null) {
+        this._recordTabNavigation(created.id, safeUrl, safeUrl);
       }
       return BrowserActionController.serializeTab(await chrome.tabs.get(created.id));
     });
@@ -563,6 +596,9 @@ export class BrowserActionController {
       params.waitForLoad !== false
         ? await this._waitForTabComplete(tabId, timeout, { waitForNavStart: true })
         : BrowserActionController.serializeTab(await chrome.tabs.get(tabId));
+    if (!isReload) {
+      this._recordTabNavigation(tabId, targetUrl, updated.url || targetUrl);
+    }
     await this._setHudActive(tabId, `Viewing ${UrlAccessPolicy.extractHost(updated.url || targetUrl)}`);
     this._scheduleHudIdle(tabId);
     return updated;
@@ -649,6 +685,7 @@ export class BrowserActionController {
 
   async _actionClick(params, caller, checkCancelled, reportContext) {
     const tab = await this._requireAccessibleTab(params.tabId, caller, reportContext);
+    await this._markTabAutomating(tab, caller);
     const target = await this._resolvePoint(tab.id, params);
     const button = params.button === "right" || params.button === "middle" ? params.button : "left";
     const clickCount = Math.min(Math.max(Number(params.clickCount) || 1, 1), 3);
@@ -830,6 +867,7 @@ export class BrowserActionController {
 
   async _actionType(params, caller, checkCancelled, reportContext) {
     const tab = await this._requireAccessibleTab(params.tabId, caller, reportContext);
+    await this._markTabAutomating(tab, caller);
     const text = String(params.text ?? "");
     let isSensitive = Boolean(params.redact);
     let target = null;
@@ -914,6 +952,7 @@ export class BrowserActionController {
 
   async _actionPressKey(params, caller, reportContext) {
     const tab = await this._requireAccessibleTab(params.tabId, caller, reportContext);
+    await this._markTabAutomating(tab, caller);
     const spec = BrowserActionController.resolveKeySpec(params.key);
     const modifiers = BrowserActionController.encodeModifierMask(params.modifiers || []);
     const label =
@@ -977,6 +1016,7 @@ export class BrowserActionController {
 
   async _actionEval(params, caller, checkCancelled, reportContext) {
     const tab = await this._requireAccessibleTab(params.tabId, caller, reportContext);
+    await this._markTabAutomating(tab, caller);
     await this._setHudActive(tab.id, "Inspecting page");
     checkCancelled();
 
@@ -1654,6 +1694,207 @@ export class BrowserActionController {
     }
   }
 
+  async _markTabAutomating(tab, caller) {
+    if (!tab || typeof tab.id !== "number") return;
+    if (typeof tab.windowId === "number") {
+      await this._enforcer?.snapshotUserActiveTab?.(tab.windowId);
+    }
+    this._automatingTabs.set(tab.id, {
+      until: Date.now() + 2500,
+      conversationId: String(caller?.conversationId || ""),
+      conversationTitle: String(caller?.conversationTitle || ""),
+    });
+  }
+
+  async _handlePossibleAgentPopupTab(newTab) {
+    if (!newTab || typeof newTab.id !== "number" || typeof newTab.openerTabId !== "number") {
+      return;
+    }
+    const autoCtx = this._automatingTabs.get(newTab.openerTabId);
+    if (!autoCtx || Date.now() > autoCtx.until || !autoCtx.conversationId) {
+      return;
+    }
+
+    this._enforcer?.authorizeAgentPopupTab?.(newTab.id);
+    if (newTab.active && typeof newTab.windowId === "number") {
+      await this._enforcer?.restoreSnapshottedActiveTab?.(newTab.windowId, newTab.id);
+    }
+
+    const attachRes = await this._tabGroups.attachAgentTabToConversationGroup(newTab.id, {
+      conversationId: autoCtx.conversationId,
+      title: autoCtx.conversationTitle,
+    });
+    if (typeof newTab.windowId === "number") {
+      await this._enforcer?.restoreSnapshottedActiveTab?.(newTab.windowId, newTab.id);
+    }
+
+    const loaded = await this._waitForTabComplete(newTab.id, 12_000);
+    if (attachRes?.groupId != null && loaded?.url) {
+      await this._deduplicatePostRedirectTab(attachRes.groupId, newTab.id, loaded.url, loaded.url);
+    }
+  }
+
+  _recordTabNavigation(tabId, requestedUrl, landedUrl) {
+    if (typeof tabId !== "number") return;
+    const req = BrowserActionController.normalizeUrlIdentity(requestedUrl);
+    const land = BrowserActionController.normalizeUrlIdentity(landedUrl || requestedUrl);
+    if (!req || !land) return;
+    this._tabNavMemory.set(tabId, {
+      requestedBaseKey: req.baseKey,
+      requestedFullKey: req.fullKey,
+      landedBaseKey: land.baseKey,
+      landedFullKey: land.fullKey,
+    });
+  }
+
+  _findMatchingGroupedTab(groupTabs, requestedUrl) {
+    if (!Array.isArray(groupTabs) || groupTabs.length === 0) return null;
+    const ordered = [...groupTabs].sort((a, b) => {
+      const aComplete = a?.status === "complete" ? 0 : 1;
+      const bComplete = b?.status === "complete" ? 0 : 1;
+      return aComplete - bComplete;
+    });
+    for (const tab of ordered) {
+      if (!tab || tab.id == null) continue;
+      const candUrl = tab.url || tab.pendingUrl || "";
+      if (BrowserActionController._isBlankNewTabUrl(candUrl)) continue;
+      if (
+        BrowserActionController.urlsMatchForTabReuse(
+          requestedUrl,
+          candUrl,
+          this._tabNavMemory.get(tab.id)
+        )
+      ) {
+        return tab;
+      }
+    }
+    return null;
+  }
+
+  async _deduplicatePostRedirectTab(groupId, createdTabId, requestedUrl, landedUrl) {
+    if (groupId == null || !landedUrl || BrowserActionController._isBlankNewTabUrl(landedUrl)) {
+      return null;
+    }
+    const postTabs = await chrome.tabs.query({ groupId }).catch(() => []);
+    for (const other of postTabs) {
+      if (!other || other.id == null || other.id === createdTabId) continue;
+      const otherUrl = other.url || other.pendingUrl || "";
+      if (BrowserActionController.urlsMatchAfterRedirect(landedUrl, otherUrl)) {
+        this._recordTabNavigation(other.id, requestedUrl, otherUrl || landedUrl);
+        await this._debugger.detach(createdTabId).catch(() => {});
+        await chrome.tabs.remove(createdTabId).catch(() => {});
+        return other;
+      }
+    }
+    return null;
+  }
+
+  static normalizeUrlIdentity(rawUrl) {
+    const str = String(rawUrl || "").trim();
+    if (!str) return null;
+    let parsed;
+    try {
+      parsed = new URL(str);
+    } catch {
+      return null;
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+
+    const host = parsed.hostname
+      .toLowerCase()
+      .replace(/\.+$/, "")
+      .replace(/^www\./, "");
+    if (!host) return null;
+
+    const isDefaultPort =
+      !parsed.port ||
+      (parsed.protocol === "https:" && parsed.port === "443") ||
+      (parsed.protocol === "http:" && parsed.port === "80");
+    const portPart = isDefaultPort ? "" : `:${parsed.port}`;
+
+    let cleanPath = parsed.pathname.replace(/\/{2,}/g, "/");
+    try {
+      cleanPath = decodeURI(cleanPath);
+    } catch {}
+    if (cleanPath.length > 1) {
+      cleanPath = cleanPath.replace(/\/+$/, "");
+    }
+    if (cleanPath === "/") cleanPath = "";
+
+    const ignoredParams = new Set([
+      "utm_source",
+      "utm_medium",
+      "utm_campaign",
+      "utm_term",
+      "utm_content",
+      "fbclid",
+      "gclid",
+    ]);
+    const pairs = [];
+    for (const [k, v] of parsed.searchParams.entries()) {
+      if (ignoredParams.has(k.toLowerCase())) continue;
+      pairs.push([k, v]);
+    }
+    pairs.sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])));
+    const query = pairs
+      .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
+      .join("&");
+
+    const hash = parsed.hash ? parsed.hash.slice(1).trim().toLowerCase() : "";
+    const hostPortKey = `${host}${portPart}`;
+    const baseKey = `${hostPortKey}${cleanPath}${query ? "?" + query : ""}`;
+    const fullKey = `${baseKey}${hash ? "#" + hash : ""}`;
+    const isBareRoot = cleanPath === "" && query === "" && hash === "";
+    const isLocaleRoot =
+      query === "" &&
+      hash === "" &&
+      (cleanPath === "" || /^\/[a-z]{2}(?:-[a-z]{2})?$/i.test(cleanPath));
+
+    return {
+      hostPortKey,
+      baseKey,
+      fullKey,
+      hash,
+      isBareRoot,
+      isLocaleRoot,
+    };
+  }
+
+  static urlsMatchForTabReuse(requestedUrl, candidateUrl, navEntry = null) {
+    const req = BrowserActionController.normalizeUrlIdentity(requestedUrl);
+    const cand = BrowserActionController.normalizeUrlIdentity(candidateUrl);
+    if (!req || !cand) return false;
+
+    if (req.fullKey === cand.fullKey) return true;
+    if (req.baseKey === cand.baseKey && req.hash === "") return true;
+    if (
+      req.baseKey === cand.baseKey &&
+      cand.hash === "" &&
+      req.hash !== "" &&
+      !req.hash.startsWith("/") &&
+      !req.hash.startsWith("!")
+    ) {
+      return true;
+    }
+    if (req.isBareRoot && cand.isLocaleRoot && req.hostPortKey === cand.hostPortKey) {
+      return true;
+    }
+    if (navEntry && cand.baseKey === navEntry.landedBaseKey) {
+      if (req.fullKey === navEntry.requestedFullKey) return true;
+      if (req.hash === "" && req.baseKey === navEntry.requestedBaseKey) return true;
+    }
+    return false;
+  }
+
+  static urlsMatchAfterRedirect(landedUrl, existingTabUrl) {
+    const land = BrowserActionController.normalizeUrlIdentity(landedUrl);
+    const exist = BrowserActionController.normalizeUrlIdentity(existingTabUrl);
+    if (!land || !exist) return false;
+    return land.fullKey === exist.fullKey;
+  }
+
   static _isBlankNewTabUrl(rawUrl) {
     const u = String(rawUrl || "").trim().toLowerCase();
     return (
@@ -1718,8 +1959,10 @@ export class BrowserActionController {
 
   static _summarizeSuccess(action, params, result) {
     switch (action) {
-      case "open_tab":
-        return `Opened ${UrlAccessPolicy.extractHost(params.url) || params.url}`;
+      case "open_tab": {
+        const host = UrlAccessPolicy.extractHost(params.url) || params.url;
+        return result?.reusedExisting ? `Reused open tab (${host})` : `Opened ${host}`;
+      }
       case "navigate":
         return params.url === "reload"
           ? "Reloaded tab"
@@ -1763,7 +2006,7 @@ export class BrowserActionController {
       case "group_tabs":
         return `Updated tab group`;
       case "activate_tab":
-        return `Switched to tab #${params.tabId}`;
+        return `Verified background tab #${params.tabId}`;
       case "close_tab":
         return `Closed tab #${params.tabId}`;
       default:

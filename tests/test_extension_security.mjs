@@ -212,6 +212,7 @@ async function runTests() {
       "IO.read",
       "FileSystem.requestDirectoryContent",
       "Page.setBypassCSP",
+      "Page.bringToFront",
       "Security.setOverrideCertificateErrors",
       "Target.createTarget",
       "Fetch.enable",
@@ -260,6 +261,9 @@ async function runTests() {
     let nextCreatedTabId = 60;
 
     const noopListener = () => ({ addListener() {}, removeListener() {} });
+    const createdTabListeners = [];
+    let simulateRedirectMap = new Map();
+    let createCallCount = 0;
 
     const dbgAttachCalls = [];
     const dbgEnableOrder = [];
@@ -341,6 +345,7 @@ async function runTests() {
           return { ...t };
         },
         async create(props) {
+          createCallCount += 1;
           const id = nextCreatedTabId++;
           const winId = props.windowId ?? 1;
           if (props.active) {
@@ -348,6 +353,7 @@ async function runTests() {
               if (other.windowId === winId) other.active = false;
             }
           }
+          const finalUrl = simulateRedirectMap.get(props.url) || props.url || "about:blank";
           const created = {
             id,
             windowId: winId,
@@ -357,9 +363,12 @@ async function runTests() {
             pinned: false,
             status: "complete",
             title: "New",
-            url: props.url || "about:blank",
+            url: finalUrl,
           };
           mockTabs.set(id, created);
+          for (const fn of createdTabListeners) {
+            fn({ ...created });
+          }
           return { ...created };
         },
         async group({ groupId, tabIds }) {
@@ -420,7 +429,12 @@ async function runTests() {
         onRemoved: noopListener(),
         onUpdated: noopListener(),
         onActivated: noopListener(),
-        onCreated: noopListener(),
+        onCreated: {
+          addListener(fn) {
+            createdTabListeners.push(fn);
+          },
+          removeListener() {},
+        },
       },
       windows: {
         async get(wid, opts) {
@@ -603,17 +617,109 @@ async function runTests() {
     assert.ok(sceneCalls.some((c) => c.type === "AG_SCENE_CLICK"));
     simulateCompositorStall = false;
 
-    mockTabs.get(20).active = true;
+    // User switches to their own personal tab #10 (Side Panel auto-hides: panelVisibleInWin1 = false)
+    mockTabs.get(20).active = false;
+    mockTabs.get(10).active = true;
     panelVisibleInWin1 = false;
 
     const bgTab1 = await controller.execute(
       "open_tab",
-      { url: "https://portal.example.com/home" },
+      { url: "https://portal.example.com/home", active: true },
       { conversationId: CONV_A, conversationTitle: "Chat A" }
     );
-    assert.equal(bgTab1.active, false);
+    assert.equal(bgTab1.active, false, "open_tab must ignore active:true even when Side Panel is closed");
     assert.equal(bgTab1.groupId, 100);
-    assert.equal(mockTabs.get(20).active, true);
+    assert.equal(mockTabs.get(10).active, true, "Personal tab #10 must remain active");
+
+    // Calling open_tab again for the same page (with www., trailing slash, or anchor) must reuse bgTab1
+    const prevCreates = createCallCount;
+    const reused1 = await controller.execute(
+      "open_tab",
+      { url: "https://www.portal.example.com/home/#overview" },
+      { conversationId: CONV_A, conversationTitle: "Chat A" }
+    );
+    assert.equal(reused1.tabId, bgTab1.tabId, "Must reuse existing grouped tab instead of duplicating");
+    assert.equal(reused1.reusedExisting, true);
+    assert.equal(createCallCount, prevCreates, "Zero new tabs created when reusing open tab");
+    assert.equal(mockTabs.get(10).active, true);
+
+    // SPA boot hash (#/login) and locale homepage (/he) reuse
+    const spaTab = await controller.execute(
+      "open_tab",
+      { url: "https://ps.example.gov.il/#/login" },
+      { conversationId: CONV_A, conversationTitle: "Chat A" }
+    );
+    const spaReused = await controller.execute(
+      "open_tab",
+      { url: "https://ps.example.gov.il/" },
+      { conversationId: CONV_A, conversationTitle: "Chat A" }
+    );
+    assert.equal(spaReused.tabId, spaTab.tabId, "Hashless entrypoint must reuse open SPA tab");
+    assert.equal(spaReused.reusedExisting, true);
+
+    const localeTab = await controller.execute(
+      "open_tab",
+      { url: "https://www.bank.example.co.il/he" },
+      { conversationId: CONV_A, conversationTitle: "Chat A" }
+    );
+    const localeReused = await controller.execute(
+      "open_tab",
+      { url: "https://bank.example.co.il" },
+      { conversationId: CONV_A, conversationTitle: "Chat A" }
+    );
+    assert.equal(localeReused.tabId, localeTab.tabId, "Bare domain root must reuse locale homepage tab");
+
+    // Post-redirect deduplication + remembered redirect alias reuse
+    simulateRedirectMap.set("https://short.example.com/devices", "https://app.example.com/devices/");
+    const redirReused1 = await controller.execute(
+      "open_tab",
+      { url: "https://short.example.com/devices" },
+      { conversationId: CONV_A, conversationTitle: "Chat A" }
+    );
+    assert.equal(redirReused1.tabId, 20, "Redirecting onto already-open tab #20 must deduplicate and reuse #20");
+    assert.equal(redirReused1.reusedExisting, true);
+    const createsAfterFirstRedir = createCallCount;
+    const redirReused2 = await controller.execute(
+      "open_tab",
+      { url: "https://short.example.com/devices" },
+      { conversationId: CONV_A, conversationTitle: "Chat A" }
+    );
+    assert.equal(redirReused2.tabId, 20);
+    assert.equal(createCallCount, createsAfterFirstRedir, "Second call to remembered redirect must reuse pre-open");
+
+    // activate_tab from AI must NEVER switch focus away from personal tab #10
+    const actRes = await controller.execute(
+      "activate_tab",
+      { tabId: 20, focusWindow: true },
+      { conversationId: CONV_A, conversationTitle: "Chat A" }
+    );
+    assert.equal(actRes.focusPreserved, true);
+    assert.equal(mockTabs.get(10).active, true, "activate_tab must never steal user's active tab");
+    assert.equal(mockTabs.get(20).active, false);
+
+    // target="_blank" popup spawned during an AI click on grouped tab #20 must adopt into group 100 AND restore personal tab #10 focus
+    await controller.execute("click", { tabId: 20, x: 100, y: 100 }, { conversationId: CONV_A, conversationTitle: "Chat A" });
+    mockTabs.get(10).active = false;
+    const popupTab = {
+      id: 95,
+      openerTabId: 20,
+      windowId: 1,
+      groupId: -1,
+      index: 9,
+      active: true,
+      pinned: false,
+      status: "complete",
+      title: "Popup Portal",
+      url: "https://sub.example.com/sso",
+    };
+    mockTabs.set(95, popupTab);
+    for (const fn of createdTabListeners) {
+      fn({ ...popupTab });
+    }
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(mockTabs.get(10).active, true, "Popup spawned by AI click must restore user's active tab #10");
+    assert.equal(mockTabs.get(95).active, false);
+    assert.equal(mockTabs.get(95).groupId, 100, "Popup spawned by AI click must be grouped into conversation group 100");
 
     panelVisibleInWin1 = true;
     const bgTab2 = await controller.execute(
@@ -622,7 +728,7 @@ async function runTests() {
       { conversationId: CONV_A, conversationTitle: "Chat A" }
     );
     assert.equal(bgTab2.active, false);
-    assert.equal(mockTabs.get(20).active, true);
+    assert.equal(mockTabs.get(10).active, true);
 
     const hudSrc = fs.readFileSync(path.join(REPO_ROOT, "extension/content/hud.js"), "utf8");
     assert.equal(/mousemove/i.test(hudSrc), false);
