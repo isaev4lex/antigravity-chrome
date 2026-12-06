@@ -33,17 +33,56 @@ nh = load_native_host()
 
 
 class ServerSecurityTests(unittest.TestCase):
-    def test_live_darwin_kernel_inspector(self) -> None:
-        kernel = nh.DarwinKernelInspector()
+    def test_live_host_kernel_inspector_and_linux_proc(self) -> None:
+        kernel = nh.create_kernel_inspector()
         snap = kernel.inspect_process(os.getpid())
         self.assertIsNotNone(snap)
         assert snap is not None
         self.assertEqual(snap.pid, os.getpid())
-        self.assertEqual(snap.uid, os.getuid())
-        self.assertGreater(snap.birth_sec, 1_700_000_000)
+        self.assertEqual(snap.uid, nh.current_process_uid())
+        self.assertGreater((snap.birth_sec, snap.birth_usec), (0, 0))
         argv, envp = kernel.read_procargs(os.getpid())
         self.assertGreaterEqual(len(argv), 1)
         self.assertTrue(any("=" in e for e in envp))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_proc = os.path.join(tmp, "proc")
+            pdir = os.path.join(fake_proc, "4242")
+            os.makedirs(pdir, exist_ok=True)
+            real_exe = os.path.join(tmp, "node_bin")
+            with open(real_exe, "w", encoding="utf-8") as fh:
+                fh.write("bin")
+            tail_fields = " ".join(["0"] * 17 + ["987654321", "0", "0"])
+            with open(os.path.join(pdir, "stat"), "w", encoding="utf-8") as fh:
+                fh.write(f"4242 (spoofed) comm) name) S 4000 {tail_fields}\n")
+            with open(os.path.join(pdir, "cmdline"), "wb") as fh:
+                fh.write(b"/usr/bin/node\x00/opt/mcp-server.mjs\x00")
+            with open(os.path.join(pdir, "environ"), "wb") as fh:
+                fh.write(b"HOME=/home/user\x00NODE_OPTIONS=\x00")
+
+            linux_insp = nh.LinuxProcInspector(proc_root=fake_proc)
+            with mock.patch("os.readlink", return_value=real_exe):
+                lsnap = linux_insp.inspect_process(4242)
+                self.assertIsNotNone(lsnap)
+                assert lsnap is not None
+                self.assertEqual(lsnap.ppid, 4000)
+                self.assertEqual((lsnap.birth_sec, lsnap.birth_usec), (987, 654321))
+            with mock.patch("os.readlink", return_value=f"{real_exe} (deleted)"):
+                self.assertIsNone(linux_insp.inspect_process(4242))
+            l_argv, l_envp = linux_insp.read_procargs(4242)
+            self.assertEqual(l_argv, ["/usr/bin/node", "/opt/mcp-server.mjs"])
+            self.assertIn("HOME=/home/user", l_envp)
+
+            lock_file = os.path.join(tmp, "bridge.lock")
+            lock1 = nh.CrossPlatformFileLock(lock_file)
+            lock2 = nh.CrossPlatformFileLock(lock_file)
+            self.assertTrue(lock1.acquire(retries=2, delay_sec=0.01))
+            try:
+                self.assertFalse(lock2.acquire(retries=2, delay_sec=0.01))
+            finally:
+                lock1.release()
+            self.assertTrue(lock2.acquire(retries=2, delay_sec=0.01))
+            lock2.release()
 
     def test_codesign_exact_line_anchoring(self) -> None:
         verifier = nh.CodeSignatureVerifier()
@@ -114,7 +153,7 @@ class ServerSecurityTests(unittest.TestCase):
                 "allowed_client_script": mcp_script,
             }
 
-            uid = os.getuid()
+            uid = nh.current_process_uid()
             client_snap = nh.ProcessSnapshot(1001, 1000, uid, 1700000000, 123456, os.path.realpath(node_bin))
             parent_snap = nh.ProcessSnapshot(1000, 999, uid, 1700000000, 111111, os.path.realpath(parent_bin))
             grand_snap = nh.ProcessSnapshot(999, 1, uid, 1700000000, 100000, os.path.realpath(grand_bin))
@@ -130,48 +169,55 @@ class ServerSecurityTests(unittest.TestCase):
             }.get(pid)
 
             fake_conn = mock.MagicMock()
-            cred_buf = struct.pack("<II", 0, uid) + b"\x00" * 68
-            pid_buf = struct.pack("<i", 1001)
-            fake_conn.getsockopt.side_effect = (
-                lambda _lvl, opt, _sz: cred_buf if opt == nh.LOCAL_PEERCRED else pid_buf
-            )
-
             guard = nh.PeerSecurityGuard(policy_path, token_path, fake_kernel, fake_codesign)
 
-            with open(policy_path, "w", encoding="utf-8") as fh:
-                json.dump(base_policy, fh)
-            fake_kernel.read_procargs.return_value = ([node_bin, mcp_script], ["HOME=/tmp", "NODE_OPTIONS="])
-            ok, reason, snap = guard.verify_socket_peer(fake_conn)
-            self.assertTrue(ok, reason)
-            self.assertIsNotNone(snap)
+            with mock.patch.object(
+                nh,
+                "extract_socket_peer_credentials",
+                return_value=(True, "ok", 1001, uid),
+            ):
+                with open(policy_path, "w", encoding="utf-8") as fh:
+                    json.dump(base_policy, fh)
+                fake_kernel.read_procargs.return_value = ([node_bin, mcp_script], ["HOME=/tmp", "NODE_OPTIONS="])
+                ok, reason, snap = guard.verify_socket_peer(fake_conn)
+                self.assertTrue(ok, reason)
+                self.assertIsNotNone(snap)
 
-            fake_kernel.read_procargs.return_value = ([node_bin, "-e", "evil()", mcp_script], [])
-            ok, reason, _ = guard.verify_socket_peer(fake_conn)
-            self.assertFalse(ok)
-            self.assertIn("argc", reason)
+                fake_kernel.read_procargs.return_value = ([node_bin, "-e", "evil()", mcp_script], [])
+                ok, reason, _ = guard.verify_socket_peer(fake_conn)
+                self.assertFalse(ok)
+                self.assertIn("argc", reason)
 
-            fake_kernel.read_procargs.return_value = (
-                [node_bin, mcp_script],
-                ["NODE_OPTIONS=--require=/tmp/pwn.js"],
-            )
-            ok, reason, _ = guard.verify_socket_peer(fake_conn)
-            self.assertFalse(ok)
-            self.assertIn("NODE_OPTIONS", reason)
+                fake_kernel.read_procargs.return_value = (
+                    [node_bin, mcp_script],
+                    ["NODE_OPTIONS=--require=/tmp/pwn.js"],
+                )
+                ok, reason, _ = guard.verify_socket_peer(fake_conn)
+                self.assertFalse(ok)
+                self.assertIn("NODE_OPTIONS", reason)
 
-            fake_kernel.read_procargs.return_value = (
-                [node_bin, mcp_script],
-                ["DYLD_INSERT_LIBRARIES=/tmp/pwn.dylib"],
-            )
-            ok, reason, _ = guard.verify_socket_peer(fake_conn)
-            self.assertFalse(ok)
-            self.assertIn("DYLD_INSERT_LIBRARIES", reason)
+                fake_kernel.read_procargs.return_value = (
+                    [node_bin, mcp_script],
+                    ["DYLD_INSERT_LIBRARIES=/tmp/pwn.dylib"],
+                )
+                ok, reason, _ = guard.verify_socket_peer(fake_conn)
+                self.assertFalse(ok)
+                self.assertIn("DYLD_INSERT_LIBRARIES", reason)
 
-            bad_pol = dict(base_policy, allowed_client_executables=[])
-            with open(policy_path, "w", encoding="utf-8") as fh:
-                json.dump(bad_pol, fh)
-            fake_kernel.read_procargs.return_value = ([node_bin, mcp_script], [])
-            ok, _, _ = guard.verify_socket_peer(fake_conn)
-            self.assertFalse(ok)
+                fake_kernel.read_procargs.return_value = (
+                    [node_bin, mcp_script],
+                    ["LD_PRELOAD=/tmp/pwn.so"],
+                )
+                ok, reason, _ = guard.verify_socket_peer(fake_conn)
+                self.assertFalse(ok)
+                self.assertIn("LD_PRELOAD", reason)
+
+                bad_pol = dict(base_policy, allowed_client_executables=[])
+                with open(policy_path, "w", encoding="utf-8") as fh:
+                    json.dump(bad_pol, fh)
+                fake_kernel.read_procargs.return_value = ([node_bin, mcp_script], [])
+                ok, _, _ = guard.verify_socket_peer(fake_conn)
+                self.assertFalse(ok)
 
             reused_snap = nh.ProcessSnapshot(1001, 1000, uid, 1700000000, 999999, os.path.realpath(node_bin))
             fake_kernel.inspect_process.side_effect = lambda pid: reused_snap if pid == 1001 else None
@@ -393,7 +439,7 @@ class ServerSecurityTests(unittest.TestCase):
                 )
 
             def invoke_hook():
-                env = dict(os.environ, HOME=fake_home)
+                env = dict(os.environ, HOME=fake_home, USERPROFILE=fake_home)
                 proc = subprocess.run(
                     [sys.executable, HOOK_PATH],
                     input=json.dumps({"conversation_id": cid, "prompt": ""}),
@@ -529,18 +575,24 @@ class ServerSecurityTests(unittest.TestCase):
             png_bytes = base64.b64decode(
                 "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAFElEQVR4nGP8z8AARIQB46hC5wAA8f8B/f4pX6wAAAAASUVORK5CYII="
             )
-            src_png = os.path.join(tmp, "seed.png")
-            sample_heic = os.path.join(tmp, "sample_photo.HEIC")
-            with open(src_png, "wb") as fh:
-                fh.write(png_bytes)
-            subprocess.run(
-                ["/usr/bin/sips", "-s", "format", "heic", src_png, "--out", sample_heic],
-                check=True,
-                capture_output=True,
-                timeout=10,
-            )
-            with open(sample_heic, "rb") as fh:
-                heic_b64 = base64.b64encode(fh.read()).decode("ascii")
+            fake_jpeg_bytes = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+            has_macos_sips = os.path.isfile("/usr/bin/sips")
+            if has_macos_sips:
+                src_png = os.path.join(tmp, "seed.png")
+                sample_heic = os.path.join(tmp, "sample_photo.HEIC")
+                with open(src_png, "wb") as fh:
+                    fh.write(png_bytes)
+                subprocess.run(
+                    ["/usr/bin/sips", "-s", "format", "heic", src_png, "--out", sample_heic],
+                    check=True,
+                    capture_output=True,
+                    timeout=10,
+                )
+                with open(sample_heic, "rb") as fh:
+                    heic_b64 = base64.b64encode(fh.read()).decode("ascii")
+            else:
+                heic_b64 = base64.b64encode(b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00heic").decode("ascii")
+                client._transcode_image_with_sips = lambda _raw, _ext, max_edge_px=0: fake_jpeg_bytes
 
             prev = client.render_attachment_preview("sample_photo.HEIC", heic_b64)
             self.assertTrue(prev["dataUrl"].startswith("data:image/jpeg;base64,"))
@@ -563,7 +615,8 @@ class ServerSecurityTests(unittest.TestCase):
             )
             self.assertEqual(len(saved), 3)
             self.assertTrue(saved[0]["id"].endswith(".jpg"))
-            self.assertEqual(os.stat(saved[0]["path"]).st_mode & 0o777, 0o600)
+            if sys.platform != "win32":
+                self.assertEqual(os.stat(saved[0]["path"]).st_mode & 0o777, 0o600)
 
             new_cid = "aaaa1111-2222-3333-4444-555555555555"
             upgraded_cid = "bbbb1111-2222-3333-4444-555555555555"
@@ -803,6 +856,19 @@ class ServerSecurityTests(unittest.TestCase):
                 srv_thread.join(timeout=1.0)
             finally:
                 srv.server_close()
+
+    def test_release_packager_builds_deterministic_archives(self) -> None:
+        pkg_path = os.path.join(REPO_ROOT, "scripts", "package_release.py")
+        spec = importlib.util.spec_from_file_location("pkg_release_mod", pkg_path)
+        assert spec and spec.loader
+        pkg_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pkg_mod)
+        with tempfile.TemporaryDirectory() as tmp_dist:
+            built = pkg_mod.build_release_artifacts(out_dir=tmp_dist)
+            self.assertEqual(len(built), 4)
+            for p in built:
+                self.assertTrue(os.path.isfile(p))
+                self.assertGreater(os.path.getsize(p), 32)
 
 
 if __name__ == "__main__":

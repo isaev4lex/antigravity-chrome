@@ -21,9 +21,23 @@ import os from "node:os";
 import path from "node:path";
 import url from "node:url";
 
-const SERVER_VERSION = "3.5.2";
+const SERVER_VERSION = "3.6.0";
 const RUNTIME_DIR = path.join(os.homedir(), ".gemini", "chrome-bridge");
-const SOCKET_PATH = path.join(RUNTIME_DIR, "bridge.sock");
+
+function resolveDefaultSocketEndpoint(homeDir = os.homedir(), platform = process.platform) {
+  if (platform === "win32") {
+    const normHome = path.win32.resolve(homeDir).replace(/\\+$/, "").toLowerCase();
+    const digest = crypto
+      .createHash("sha256")
+      .update(normHome)
+      .digest("hex")
+      .slice(0, 20);
+    return `\\\\.\\pipe\\ag-chrome-bridge-${digest}`;
+  }
+  return path.join(homeDir, ".gemini", "chrome-bridge", "bridge.sock");
+}
+
+const SOCKET_PATH = resolveDefaultSocketEndpoint();
 const SECRET_TOKEN_PATH = path.join(RUNTIME_DIR, "secret.token");
 const MAX_STREAM_BUFFER_CHARS = 24 * 1024 * 1024;
 
@@ -141,10 +155,20 @@ class ScreenshotFileGuard {
     "/usr",
     "/bin",
     "/sbin",
+    "/root",
+    "/boot",
+    "/proc",
+    "/sys",
+    "/dev",
     "/var/root",
     "/private/var/root",
     "/private/var/db",
     "/Applications",
+    process.env.SystemRoot || "C:\\Windows",
+    process.env.ProgramFiles || "C:\\Program Files",
+    process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)",
+    process.env.ProgramData || "C:\\ProgramData",
+    path.join(os.homedir(), "AppData"),
     path.join(os.homedir(), "Library"),
     path.join(os.homedir(), ".ssh"),
     path.join(os.homedir(), ".gnupg"),
@@ -159,8 +183,10 @@ class ScreenshotFileGuard {
   ];
 
   static _normalizeForCompare(targetPath) {
-    const cleaned = path.resolve(targetPath).replace(/\/+$/, "") || "/";
-    return process.platform === "darwin" ? cleaned.toLowerCase() : cleaned;
+    const cleaned = path.resolve(targetPath).replace(/[\\/]+$/, "") || path.parse(path.resolve(targetPath)).root || "/";
+    return process.platform === "darwin" || process.platform === "win32"
+      ? cleaned.toLowerCase()
+      : cleaned;
   }
 
   static _buildBlockedRoots() {
@@ -347,7 +373,8 @@ class PersistentBridgeClient {
     }
 
     this._connectingPromise = new Promise((resolve, reject) => {
-      if (!fs.existsSync(this._socketPath)) {
+      const isWinNamedPipe = this._socketPath.startsWith("\\\\.\\pipe\\");
+      if (!isWinNamedPipe && !fs.existsSync(this._socketPath)) {
         this._connectingPromise = null;
         reject(
           new Error(
@@ -1143,6 +1170,7 @@ export {
   SchemaGuard,
   ScreenshotFileGuard,
   TOOL_DEFINITIONS,
+  resolveDefaultSocketEndpoint,
 };
 
 const isDirectExecution = (() => {

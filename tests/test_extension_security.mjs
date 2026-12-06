@@ -8,6 +8,7 @@
  * - extension/background/action-controller.js (BrowserActionController + zero-debugger fallbacks)
  */
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -20,6 +21,7 @@ import {
   SchemaGuard,
   ScreenshotFileGuard,
   TOOL_DEFINITIONS,
+  resolveDefaultSocketEndpoint,
 } from "../server/mcp-server.mjs";
 import {
   CdpCommandGuard,
@@ -102,10 +104,23 @@ async function runTests() {
     );
     assert.equal(fs.existsSync(fakeSshParent), false, "Must NOT mkdir inside ~/.ssh before check!");
 
+    const platformBlocked =
+      process.platform === "win32"
+        ? [
+            path.join(process.env.SystemRoot || "C:\\Windows", "evil.png"),
+            path.join(process.env.ProgramFiles || "C:\\Program Files", "evil.png"),
+            path.join(os.homedir(), "AppData", "evil.png"),
+          ]
+        : [
+            "/etc/evil.png",
+            "/usr/evil.png",
+            ...(process.platform === "darwin"
+              ? ["/private/etc/evil.png", "/PRIVATE/ETC/evil.png"]
+              : []),
+          ];
+
     for (const badPath of [
-      "/etc/evil.png",
-      "/private/etc/evil.png",
-      "/PRIVATE/ETC/evil.png",
+      ...platformBlocked,
       path.join(os.homedir(), ".gemini", "chrome-bridge", "evil.png"),
       path.join(os.homedir(), ".gemini", "config", "evil.png"),
     ]) {
@@ -115,6 +130,33 @@ async function runTests() {
         `Block ${badPath}`
       );
     }
+
+    // Cross-language IPC endpoint parity (Node.js mcp-server.mjs <-> Python platform_security.py)
+    const pyExe = process.platform === "win32" ? "python" : "python3";
+    const pyEndpointsRaw = execFileSync(
+      pyExe,
+      [
+        "-c",
+        [
+          "import json, sys",
+          `sys.path.insert(0, ${JSON.stringify(path.join(REPO_ROOT, "server"))})`,
+          "import platform_security as ps",
+          'print(json.dumps({"win": ps.resolve_default_ipc_endpoint("C:\\\\Users\\\\Alice\\\\", "win32"), "linux": ps.resolve_default_ipc_endpoint("/home/alice", "linux")}))',
+        ].join("; "),
+      ],
+      { encoding: "utf8" }
+    ).trim();
+    const pyEndpoints = JSON.parse(pyEndpointsRaw);
+    assert.equal(
+      resolveDefaultSocketEndpoint("C:\\Users\\Alice\\", "win32"),
+      pyEndpoints.win,
+      "Windows Named Pipe endpoint must match Python byte-for-byte"
+    );
+    assert.equal(
+      resolveDefaultSocketEndpoint("/home/alice", "linux").replace(/\\/g, "/"),
+      pyEndpoints.linux.replace(/\\/g, "/"),
+      "POSIX socket endpoint must match Python"
+    );
 
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-shot-test-"));
     try {
@@ -132,16 +174,26 @@ async function runTests() {
       const symTarget = path.join(tmpDir, "real.png");
       fs.writeFileSync(symTarget, "orig");
       const symLink = path.join(tmpDir, "link.png");
-      fs.symlinkSync(symTarget, symLink);
-      expectThrows(
-        () => ScreenshotFileGuard.writeSafe(symLink, "iVBORw0KGgo="),
-        /symbolic link/,
-        "Block symlink overwrite"
-      );
+      let symlinkCreated = false;
+      try {
+        fs.symlinkSync(symTarget, symLink);
+        symlinkCreated = true;
+      } catch (err) {
+        if (process.platform !== "win32" || err.code !== "EPERM") throw err;
+      }
+      if (symlinkCreated) {
+        expectThrows(
+          () => ScreenshotFileGuard.writeSafe(symLink, "iVBORw0KGgo="),
+          /symbolic link/,
+          "Block symlink overwrite"
+        );
+      }
 
       const okOut = ScreenshotFileGuard.writeSafe(path.join(tmpDir, "sub", "valid.png"), "iVBORw0KGgo=");
       const st = fs.statSync(okOut);
-      assert.equal(st.mode & 0o777, 0o600, "Written screenshot must have 0600 permissions");
+      if (process.platform !== "win32") {
+        assert.equal(st.mode & 0o777, 0o600, "Written screenshot must have 0600 permissions");
+      }
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

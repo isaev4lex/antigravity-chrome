@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
     branches: [main]
 
@@ -10,18 +11,90 @@ permissions:
   contents: read
 
 jobs:
-  verify-macos:
-    name: macOS Security & Unit Suite
-    runs-on: macos-latest
-    timeout-minutes: 5
+  verify:
+    name: ${{ matrix.label }} Security & Installer Suite
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            label: macOS
+          - os: ubuntu-latest
+            label: Linux
+          - os: windows-latest
+            label: Windows
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "22"
 
-      - name: Run syntax, AST, and security test suites
-        run: chmod +x scripts/test.sh install.sh uninstall.sh && ./scripts/test.sh
+      - name: Run cross-platform syntax, AST, and security test suites
+        run: python scripts/test.py
+
+      - name: Verify POSIX installer & uninstaller (macOS & Linux)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          FAKE_HOME="$(mktemp -d)"
+          trap 'rm -rf "${FAKE_HOME}"' EXIT
+          chmod +x install.sh uninstall.sh scripts/test.sh
+          HOME="${FAKE_HOME}" ./install.sh
+          test -f "${FAKE_HOME}/.gemini/config/plugins/chrome-bridge/plugin.json"
+          test -f "${FAKE_HOME}/.gemini/config/plugins/chrome-bridge/hooks.json"
+          test -f "${FAKE_HOME}/.gemini/config/plugins/chrome-bridge/mcp_config.json"
+          test -f "${FAKE_HOME}/.gemini/chrome-bridge/secret.token"
+          test -f "${FAKE_HOME}/.gemini/chrome-bridge/policy.json"
+          HOME="${FAKE_HOME}" ./uninstall.sh
+          test ! -d "${FAKE_HOME}/.gemini/config/plugins/chrome-bridge"
+          test ! -d "${FAKE_HOME}/.gemini/chrome-bridge"
+
+      - name: Verify PowerShell installer & uninstaller (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $FakeHome = Join-Path $env:RUNNER_TEMP "ag_home_test"
+          New-Item -ItemType Directory -Force -Path $FakeHome | Out-Null
+          $OrigProfile = $env:USERPROFILE
+          try {
+            $env:USERPROFILE = $FakeHome
+            & ./install.ps1
+            $PluginDir = Join-Path $FakeHome ".gemini\config\plugins\chrome-bridge"
+            $RuntimeDir = Join-Path $FakeHome ".gemini\chrome-bridge"
+            foreach ($f in @(
+              (Join-Path $PluginDir "plugin.json"),
+              (Join-Path $PluginDir "hooks.json"),
+              (Join-Path $PluginDir "mcp_config.json"),
+              (Join-Path $PluginDir "server\native-host.cmd"),
+              (Join-Path $PluginDir "server\com.local.chromebridge.json"),
+              (Join-Path $RuntimeDir "secret.token"),
+              (Join-Path $RuntimeDir "policy.json")
+            )) {
+              if (-not (Test-Path $f)) { throw "Missing installed file: $f" }
+            }
+            $RegVal = (Get-ItemProperty -Path "HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.local.chromebridge")."(Default)"
+            if (-not $RegVal.EndsWith("com.local.chromebridge.json")) {
+              throw "Unexpected registry manifest path: $RegVal"
+            }
+            & ./uninstall.ps1
+            if (Test-Path $PluginDir) { throw "PluginDir was not removed by uninstall.ps1" }
+            if (Test-Path $RuntimeDir) { throw "RuntimeDir was not removed by uninstall.ps1" }
+            if (Test-Path "HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.local.chromebridge") {
+              throw "Registry key was not removed by uninstall.ps1"
+            }
+          } finally {
+            $env:USERPROFILE = $OrigProfile
+            Remove-Item -Recurse -Force $FakeHome -ErrorAction SilentlyContinue
+          }

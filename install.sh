@@ -5,9 +5,10 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_DIR="${HOME}/.gemini/config/plugins/chrome-bridge"
 RUNTIME_DIR="${HOME}/.gemini/chrome-bridge"
 EXT_ID="eafjanjkfecnganeedkccdidbpbfojlb"
+OS_NAME="$(uname -s)"
 
-if [[ "$(uname -s)" != "Darwin" ]]; then
-  echo "Error: Antigravity for Chrome requires macOS (uses XNU LOCAL_PEERPID, proc_pidinfo, KERN_PROCARGS2, and Apple codesign)." >&2
+if [[ "${OS_NAME}" != "Darwin" && "${OS_NAME}" != "Linux" ]]; then
+  echo "Error: install.sh supports macOS and Linux. On Windows, run: powershell -ExecutionPolicy Bypass -File .\\install.ps1" >&2
   exit 1
 fi
 
@@ -16,6 +17,7 @@ if [[ -z "${NODE_BIN}" ]]; then
   for cand in \
     "/opt/homebrew/bin/node" \
     "/usr/local/bin/node" \
+    "/usr/bin/node" \
     "${HOME}/.volta/bin/node" \
     "${HOME}/.local/share/fnm/aliases/default/bin/node"; do
     if [[ -x "${cand}" ]]; then
@@ -28,7 +30,7 @@ if [[ -z "${NODE_BIN}" ]] && compgen -G "${HOME}/.nvm/versions/node/*/bin/node" 
   NODE_BIN="$(ls -1 "${HOME}"/.nvm/versions/node/*/bin/node | sort -V | tail -n 1)"
 fi
 if [[ -z "${NODE_BIN}" ]]; then
-  echo "Error: Node.js (v18+) is required. Install it via Homebrew (brew install node) or nodejs.org." >&2
+  echo "Error: Node.js (v18+) is required." >&2
   exit 1
 fi
 
@@ -42,16 +44,17 @@ if [[ -z "${PYTHON_BIN}" ]]; then
 fi
 
 APP_BUNDLE="/Applications/Antigravity.app"
-if [[ ! -d "${APP_BUNDLE}" && -d "${HOME}/Applications/Antigravity.app" ]]; then
-  APP_BUNDLE="${HOME}/Applications/Antigravity.app"
-fi
-LANG_SERVER="${APP_BUNDLE}/Contents/Resources/bin/language_server"
-if [[ ! -x "${LANG_SERVER}" ]]; then
-  echo "Warning: ${LANG_SERVER} was not found. Install Google Antigravity in /Applications or ~/Applications first." >&2
+if [[ "${OS_NAME}" == "Darwin" ]]; then
+  if [[ ! -d "${APP_BUNDLE}" && -d "${HOME}/Applications/Antigravity.app" ]]; then
+    APP_BUNDLE="${HOME}/Applications/Antigravity.app"
+  fi
+  LANG_SERVER="${APP_BUNDLE}/Contents/Resources/bin/language_server"
+  if [[ ! -x "${LANG_SERVER}" ]]; then
+    echo "Warning: ${LANG_SERVER} was not found. Install Google Antigravity in /Applications or ~/Applications first." >&2
+  fi
 fi
 
-PRIMARY_NM_DIR="${HOME}/Library/Application Support/Google/Chrome/NativeMessagingHosts"
-mkdir -p "${PLUGIN_DIR}" "${PRIMARY_NM_DIR}"
+mkdir -p "${PLUGIN_DIR}"
 install -d -m 0700 "${RUNTIME_DIR}"
 
 RESET_RULES=0
@@ -75,7 +78,7 @@ cp "${REPO_DIR}/plugin/plugin.json" "${STAGE_DIR}/plugin.json"
 find "${STAGE_DIR}" -name "__pycache__" -exec rm -rf {} +
 find "${STAGE_DIR}" -name ".DS_Store" -delete
 
-# Pin resolved python3/node shebangs so GUI LaunchServices never depends on interactive shell PATH
+# Pin resolved python3/node shebangs so GUI LaunchServices / desktop environments never depend on interactive shell PATH
 "${PYTHON_BIN}" - "${STAGE_DIR}/server/native-host.py" "${STAGE_DIR}/server/pre-invocation-hook.py" "${STAGE_DIR}/server/mcp-server.mjs" "${PYTHON_BIN}" "${NODE_BIN}" <<'PY'
 import sys
 
@@ -91,7 +94,10 @@ for target, interp in ((native_py, py_bin), (hook_py, py_bin), (mcp_mjs, node_bi
         fh.writelines(lines)
 PY
 
-chmod 0755 "${STAGE_DIR}/server/native-host.py" "${STAGE_DIR}/server/mcp-server.mjs" "${STAGE_DIR}/server/pre-invocation-hook.py"
+chmod 0755 \
+  "${STAGE_DIR}/server/native-host.py" \
+  "${STAGE_DIR}/server/mcp-server.mjs" \
+  "${STAGE_DIR}/server/pre-invocation-hook.py"
 
 for subdir in extension server skills assets; do
   rm -rf "${PLUGIN_DIR:?}/${subdir}"
@@ -107,15 +113,16 @@ if [[ "${RESET_RULES}" -eq 1 ]] || ! compgen -G "${PLUGIN_DIR}/rules/*.md" >/dev
 fi
 rm -rf "${STAGE_DIR}"
 
-# Write hooks.json, mcp_config.json, NativeMessaging manifest(s), 0600 secret.token, and 0600 policy.json atomically
-"${PYTHON_BIN}" - "${PLUGIN_DIR}" "${RUNTIME_DIR}" "${EXT_ID}" "${NODE_BIN}" "${PYTHON_BIN}" "${APP_BUNDLE}" <<'PY'
+"${PYTHON_BIN}" - "${PLUGIN_DIR}" "${RUNTIME_DIR}" "${EXT_ID}" "${NODE_BIN}" "${PYTHON_BIN}" "${OS_NAME}" "${APP_BUNDLE}" <<'PY'
+import hashlib
 import json
 import os
 import secrets
 import shlex
+import shutil
 import sys
 
-plugin_dir, runtime_dir, ext_id, node_bin, py_bin, detected_bundle = sys.argv[1:7]
+plugin_dir, runtime_dir, ext_id, node_bin, py_bin, os_name, detected_bundle = sys.argv[1:8]
 home = os.path.expanduser("~")
 pid = os.getpid()
 
@@ -161,7 +168,7 @@ mcp_cfg = {
             "command": node_bin,
             "args": ["${PLUGIN_ROOT}/server/mcp-server.mjs"],
             "env": {
-                "AG_CHROME_BRIDGE_VERSION": "3.5.2",
+                "AG_CHROME_BRIDGE_VERSION": "3.6.0",
                 "NODE_OPTIONS": "",
             },
         }
@@ -184,24 +191,80 @@ if not os.path.exists(token_path) or os.path.getsize(token_path) < 32:
 else:
     os.chmod(token_path, 0o600)
 
-bundle_candidates = [
-    "/Applications/Antigravity.app",
-    os.path.join(home, "Applications", "Antigravity.app"),
-]
-allowed_bundles = [b for b in bundle_candidates if os.path.isdir(b)] or [detected_bundle]
-allowed_parents = [
-    os.path.join(b, "Contents", "Resources", "bin", "language_server")
-    for b in allowed_bundles
-]
+if os_name == "Darwin":
+    bundle_candidates = [
+        "/Applications/Antigravity.app",
+        os.path.join(home, "Applications", "Antigravity.app"),
+    ]
+    allowed_bundles = [b for b in bundle_candidates if os.path.isdir(b)] or [detected_bundle]
+    allowed_parents = [
+        os.path.join(b, "Contents", "Resources", "bin", "language_server")
+        for b in allowed_bundles
+    ]
+    policy = {
+        "allowed_client_executables": [os.path.realpath(node_bin)],
+        "allowed_client_script": os.path.join(plugin_dir, "server", "mcp-server.mjs"),
+        "allowed_parent_paths": allowed_parents,
+        "allowed_app_bundles": allowed_bundles,
+        "required_team_id": "EQHXZ8M8AV",
+        "required_bundle_id": "com.google.antigravity",
+    }
+    app_support = os.path.join(home, "Library", "Application Support")
+    browser_roots = [
+        os.path.join(app_support, "Google", "Chrome"),
+        os.path.join(app_support, "Google", "Chrome Beta"),
+        os.path.join(app_support, "Google", "Chrome Canary"),
+        os.path.join(app_support, "Google", "Chrome for Testing"),
+        os.path.join(app_support, "Chromium"),
+    ]
+else:
+    search_roots = [
+        "/usr/share/antigravity",
+        "/usr/lib/antigravity",
+        "/opt/Antigravity",
+        "/opt/google/antigravity",
+        os.path.join(home, ".local", "share", "antigravity"),
+        os.path.join(home, ".gemini", "antigravity"),
+    ]
+    ag_cli = shutil.which("antigravity")
+    if ag_cli:
+        search_roots.append(os.path.dirname(os.path.dirname(os.path.realpath(ag_cli))))
+    parent_bins: list[str] = []
+    parent_hashes: list[str] = []
+    for root in search_roots:
+        if not root or not os.path.isdir(root):
+            continue
+        for dirpath, _dirs, files in os.walk(root):
+            for fn in files:
+                if fn.startswith("language_server"):
+                    cand = os.path.realpath(os.path.join(dirpath, fn))
+                    if os.path.isfile(cand) and os.access(cand, os.X_OK) and cand not in parent_bins:
+                        parent_bins.append(cand)
+                        try:
+                            digest = hashlib.sha256()
+                            with open(cand, "rb") as bfh:
+                                for chunk in iter(lambda: bfh.read(131072), b""):
+                                    digest.update(chunk)
+                            parent_hashes.append(digest.hexdigest().lower())
+                        except OSError:
+                            pass
+    policy = {
+        "allowed_client_executables": [os.path.realpath(node_bin)],
+        "allowed_client_script": os.path.join(plugin_dir, "server", "mcp-server.mjs"),
+        "allowed_parent_paths": parent_bins,
+        "allowed_parent_sha256": parent_hashes,
+        "allowed_app_bundles": [],
+        "required_team_id": "",
+        "required_bundle_id": "",
+    }
+    cfg_root = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    browser_roots = [
+        os.path.join(cfg_root, "google-chrome"),
+        os.path.join(cfg_root, "google-chrome-beta"),
+        os.path.join(cfg_root, "google-chrome-unstable"),
+        os.path.join(cfg_root, "chromium"),
+    ]
 
-policy = {
-    "allowed_client_executables": [os.path.realpath(node_bin)],
-    "allowed_client_script": os.path.join(plugin_dir, "server", "mcp-server.mjs"),
-    "allowed_parent_paths": allowed_parents,
-    "allowed_app_bundles": allowed_bundles,
-    "required_team_id": "EQHXZ8M8AV",
-    "required_bundle_id": "com.google.antigravity",
-}
 write_json_atomic(os.path.join(runtime_dir, "policy.json"), policy, 0o600)
 
 nm_manifest = {
@@ -211,15 +274,6 @@ nm_manifest = {
     "type": "stdio",
     "allowed_origins": [f"chrome-extension://{ext_id}/"],
 }
-
-app_support = os.path.join(home, "Library", "Application Support")
-browser_roots = [
-    os.path.join(app_support, "Google", "Chrome"),
-    os.path.join(app_support, "Google", "Chrome Beta"),
-    os.path.join(app_support, "Google", "Chrome Canary"),
-    os.path.join(app_support, "Google", "Chrome for Testing"),
-    os.path.join(app_support, "Chromium"),
-]
 
 for idx, browser_dir in enumerate(browser_roots):
     if idx == 0 or os.path.isdir(browser_dir):
@@ -235,6 +289,6 @@ if [[ -n "${ANTIGRAVITY_CSRF_TOKEN:-}" && -n "${ANTIGRAVITY_LS_ADDRESS:-}" ]]; t
     "http://${ANTIGRAVITY_LS_ADDRESS}/exa.language_server_pb.LanguageServerService/RefreshMcpServers" >/dev/null 2>&1 || true
 fi
 
-echo "Installed Antigravity for Chrome v3.5.2 at: ${PLUGIN_DIR}"
+echo "Installed Antigravity for Chrome v3.6.0 at: ${PLUGIN_DIR}"
 echo "Load unpacked extension in chrome://extensions from:"
 echo "  ${PLUGIN_DIR}/extension"

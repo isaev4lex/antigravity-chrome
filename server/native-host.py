@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
 """
-Antigravity Chrome Native Messaging Host, Kernel-Verified Unix RPC Broker,
-and Local Antigravity Conversation Bridge (v3.5.2).
+Antigravity Chrome Native Messaging Host, Kernel-Verified Local IPC Broker,
+and Local Antigravity Conversation Bridge (v3.6.0).
 
-Security Architecture (OWASP Top 10 Hardened):
-- Zero TCP listeners: Binds only an atomic 0600 Unix domain socket under umask(0177).
+Security Architecture (OWASP Top 10 Hardened, macOS + Linux + Windows):
+- Zero TCP listeners: Binds an atomic 0600 AF_UNIX socket (macOS/Linux) or current-user-DACL Named Pipe (Windows).
 - Origin-locked Chrome pipe: Native Messaging manifest restricts allowed_origins to one extension ID.
-- XNU Kernel Peer Verification (zero /bin/ps subprocesses, PID-reuse TOCTOU-immune):
-  1. getsockopt(SOL_LOCAL, LOCAL_PEERCRED) + getsockopt(SOL_LOCAL, LOCAL_PEERPID).
-  2. libSystem proc_pidinfo(PROC_PIDTBSDINFO) verifies UID, PPID, and microsecond birth timestamp.
-  3. libSystem proc_pidpath + sysctl(CTL_KERN, KERN_PROCARGS2) verifies exact client executable
-     and exact null-delimited script argument.
-  4. Parent & grandparent ancestry verified inside signed Antigravity.app via codesign (EQHXZ8M8AV).
-  5. Constant-time 256-bit token auth (hmac.compare_digest) + post-auth birth-timestamp re-check.
+- OS Kernel Peer Verification (zero /bin/ps subprocesses, PID-reuse TOCTOU-immune):
+  1. macOS LOCAL_PEERCRED/LOCAL_PEERPID, Linux SO_PEERCRED, or Windows GetNamedPipeClientProcessId + TokenUser SID.
+  2. Kernel birth timestamp + UID/SID + executable path + exact argv/env inspection (XNU / /proc / Win32 PEB).
+  3. Parent binary verified inside signed/pinned Google Antigravity installation (codesign / WinVerifyTrust / SHA-256).
+  4. Constant-time 256-bit token auth (hmac.compare_digest) + post-auth birth-timestamp re-check.
 - Verified Antigravity Hub Client:
   - Connects to local ConversationService / LanguageServerService / agentapi ONLY after verifying
     the daemon PID in ~/.gemini/antigravity/daemon/hub_*.json belongs to the signed Antigravity language_server.
@@ -26,14 +24,13 @@ License: Apache-2.0
 from __future__ import annotations
 
 import base64
-import ctypes
-import ctypes.util
-import fcntl
 import glob
 import hmac
+import io
 import json
 import mimetypes
 import os
+from pathlib import Path
 import re
 import secrets
 import shutil
@@ -48,16 +45,38 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
 from typing import Any
 
-SOL_LOCAL = 0
-LOCAL_PEERCRED = 1
-LOCAL_PEERPID = 2
-CTL_KERN = 1
-KERN_PROCARGS2 = 49
-PROC_PIDTBSDINFO = 3
-PROC_PIDPATHINFO_MAXSIZE = 4096
+_SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SERVER_DIR not in sys.path:
+    sys.path.insert(0, _SERVER_DIR)
+
+from platform_security import (  # noqa: E402
+    CTL_KERN,
+    IS_LINUX,
+    IS_MACOS,
+    IS_WINDOWS,
+    KERN_PROCARGS2,
+    LOCAL_PEERCRED,
+    LOCAL_PEERPID,
+    PROC_PIDPATHINFO_MAXSIZE,
+    PROC_PIDTBSDINFO,
+    SOL_LOCAL,
+    CodeSignatureVerifier,
+    CrossPlatformFileLock,
+    DarwinKernelInspector,
+    LinuxProcInspector,
+    ProcessSnapshot,
+    create_ipc_listener,
+    create_kernel_inspector,
+    current_process_uid,
+    extract_socket_peer_credentials,
+    normalize_exec_path,
+    resolve_default_ipc_endpoint,
+)
+
+if IS_WINDOWS:
+    import msvcrt
 
 MAX_SOCKET_LINE_BYTES = 16 * 1024 * 1024
 MAX_CHROME_FRAME_BYTES = 64 * 1024 * 1024
@@ -191,45 +210,6 @@ USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 PANEL_MSG_MARKER = "[CHROME_SIDE_PANEL_USER_MESSAGE]"
 
 
-class _ProcBsdInfo(ctypes.Structure):
-    """macOS XNU struct proc_bsdinfo (<sys/proc_info.h>, 136 bytes on arm64/x86_64)."""
-
-    _fields_ = [
-        ("pbi_flags", ctypes.c_uint32),
-        ("pbi_status", ctypes.c_uint32),
-        ("pbi_xstatus", ctypes.c_uint32),
-        ("pbi_pid", ctypes.c_uint32),
-        ("pbi_ppid", ctypes.c_uint32),
-        ("pbi_uid", ctypes.c_uint32),
-        ("pbi_gid", ctypes.c_uint32),
-        ("pbi_ruid", ctypes.c_uint32),
-        ("pbi_rgid", ctypes.c_uint32),
-        ("pbi_svuid", ctypes.c_uint32),
-        ("pbi_svgid", ctypes.c_uint32),
-        ("rfu_1", ctypes.c_uint32),
-        ("pbi_comm", ctypes.c_char * 16),
-        ("pbi_name", ctypes.c_char * 32),
-        ("pbi_nfiles", ctypes.c_uint32),
-        ("pbi_pgid", ctypes.c_uint32),
-        ("pbi_pjobc", ctypes.c_uint32),
-        ("e_tdev", ctypes.c_uint32),
-        ("e_tpgid", ctypes.c_uint32),
-        ("pbi_nice", ctypes.c_int32),
-        ("pbi_start_tvsec", ctypes.c_uint64),
-        ("pbi_start_tvusec", ctypes.c_uint64),
-    ]
-
-
-@dataclass(frozen=True)
-class ProcessSnapshot:
-    pid: int
-    ppid: int
-    uid: int
-    birth_sec: int
-    birth_usec: int
-    executable: str
-
-
 class RotatingAuditLogger:
     """Thread-safe 0600 audit logger with size-bounded single-backup rotation."""
 
@@ -261,177 +241,6 @@ class RotatingAuditLogger:
             pass
 
 
-class DarwinKernelInspector:
-    """Queries macOS XNU kernel process tables directly via libSystem.B.dylib."""
-
-    def __init__(self) -> None:
-        lib_name = ctypes.util.find_library("System") or "/usr/lib/libSystem.B.dylib"
-        self._libc = ctypes.CDLL(lib_name)
-
-        self._libc.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
-        self._libc.proc_pidpath.restype = ctypes.c_int
-
-        self._libc.proc_pidinfo.argtypes = [
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_uint64,
-            ctypes.c_void_p,
-            ctypes.c_int,
-        ]
-        self._libc.proc_pidinfo.restype = ctypes.c_int
-
-        self._libc.sysctl.argtypes = [
-            ctypes.POINTER(ctypes.c_int),
-            ctypes.c_uint,
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_size_t),
-            ctypes.c_void_p,
-            ctypes.c_size_t,
-        ]
-        self._libc.sysctl.restype = ctypes.c_int
-
-    def pid_path(self, pid: int) -> str:
-        buf = ctypes.create_string_buffer(PROC_PIDPATHINFO_MAXSIZE)
-        rc = self._libc.proc_pidpath(int(pid), buf, PROC_PIDPATHINFO_MAXSIZE)
-        if rc <= 0:
-            return ""
-        return os.path.realpath(buf.value.decode("utf-8", errors="replace"))
-
-    def inspect_process(self, pid: int) -> ProcessSnapshot | None:
-        info = _ProcBsdInfo()
-        expected_size = ctypes.sizeof(info)
-        rc = self._libc.proc_pidinfo(
-            int(pid),
-            PROC_PIDTBSDINFO,
-            0,
-            ctypes.byref(info),
-            expected_size,
-        )
-        if rc != expected_size:
-            return None
-        exe = self.pid_path(pid)
-        if not exe:
-            return None
-        return ProcessSnapshot(
-            pid=int(info.pbi_pid),
-            ppid=int(info.pbi_ppid),
-            uid=int(info.pbi_uid),
-            birth_sec=int(info.pbi_start_tvsec),
-            birth_usec=int(info.pbi_start_tvusec),
-            executable=exe,
-        )
-
-    def read_procargs(self, pid: int) -> tuple[list[str], list[str]]:
-        mib = (ctypes.c_int * 3)(CTL_KERN, KERN_PROCARGS2, int(pid))
-        size = ctypes.c_size_t(0)
-        if self._libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0 or size.value < 4:
-            return ([], [])
-        buf = ctypes.create_string_buffer(size.value)
-        if self._libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
-            return ([], [])
-        raw = buf.raw[: size.value]
-        (argc,) = struct.unpack_from("<i", raw, 0)
-        cursor = raw.find(b"\x00", 4)
-        if cursor == -1:
-            return ([], [])
-        while cursor < len(raw) and raw[cursor] == 0:
-            cursor += 1
-        argv: list[str] = []
-        for _ in range(max(0, min(argc, 128))):
-            nul = raw.find(b"\x00", cursor)
-            if nul == -1:
-                break
-            argv.append(raw[cursor:nul].decode("utf-8", errors="replace"))
-            cursor = nul + 1
-        envp: list[str] = []
-        for _ in range(512):
-            if cursor >= len(raw) or raw[cursor] == 0:
-                break
-            nul = raw.find(b"\x00", cursor)
-            if nul == -1:
-                break
-            entry = raw[cursor:nul].decode("utf-8", errors="replace")
-            if not entry:
-                break
-            envp.append(entry)
-            cursor = nul + 1
-        return (argv, envp)
-
-    def read_argv(self, pid: int) -> list[str]:
-        return self.read_procargs(pid)[0]
-
-
-class CodeSignatureVerifier:
-    """Verifies Apple Developer ID signatures with inode+mtime caching."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._cache: dict[tuple[Any, ...], tuple[bool, str]] = {}
-
-    def verify(
-        self,
-        target_path: str,
-        required_team_id: str,
-        required_identifier: str | None = None,
-    ) -> tuple[bool, str]:
-        try:
-            st = os.stat(target_path)
-        except OSError as exc:
-            return (False, f"stat failed for {target_path}: {exc}")
-
-        key = (target_path, st.st_dev, st.st_ino, st.st_mtime_ns, required_team_id, required_identifier)
-        with self._lock:
-            cached = self._cache.get(key)
-            if cached is not None:
-                return cached
-
-        result = self._run_codesign(target_path, required_team_id, required_identifier)
-        with self._lock:
-            if len(self._cache) > 64:
-                self._cache.clear()
-            self._cache[key] = result
-        return result
-
-    @staticmethod
-    def _run_codesign(
-        target_path: str,
-        required_team_id: str,
-        required_identifier: str | None,
-    ) -> tuple[bool, str]:
-        try:
-            verify_proc = subprocess.run(
-                ["/usr/bin/codesign", "--verify", "--strict", target_path],
-                capture_output=True,
-                text=True,
-                timeout=8,
-            )
-            if verify_proc.returncode != 0:
-                return (False, f"codesign verify failed: {verify_proc.stderr.strip()}")
-
-            meta_proc = subprocess.run(
-                ["/usr/bin/codesign", "-dv", "--verbose=2", target_path],
-                capture_output=True,
-                text=True,
-                timeout=8,
-            )
-            combined = f"{meta_proc.stderr or ''}\n{meta_proc.stdout or ''}"
-            if not required_team_id or not re.search(
-                rf"^TeamIdentifier={re.escape(required_team_id)}$",
-                combined,
-                re.MULTILINE,
-            ):
-                return (False, f"TeamIdentifier mismatch on {target_path}")
-            if required_identifier and not re.search(
-                rf"^Identifier={re.escape(required_identifier)}$",
-                combined,
-                re.MULTILINE,
-            ):
-                return (False, f"Bundle Identifier mismatch on {target_path}")
-            return (True, "ok")
-        except Exception as exc:
-            return (False, f"codesign execution error: {exc}")
-
-
 class PeerSecurityGuard:
     """Enforces kernel peer credentials, ancestry, code signatures, and secret token auth."""
 
@@ -439,7 +248,7 @@ class PeerSecurityGuard:
         self,
         policy_path: str,
         token_path: str,
-        kernel: DarwinKernelInspector,
+        kernel: Any,
         codesign: CodeSignatureVerifier,
     ) -> None:
         self._policy_path = policy_path
@@ -451,16 +260,12 @@ class PeerSecurityGuard:
         with open(self._policy_path, "r", encoding="utf-8") as handle:
             return json.load(handle)
 
-    def verify_socket_peer(self, conn: socket.socket) -> tuple[bool, str, ProcessSnapshot | None]:
-        try:
-            cred_raw = conn.getsockopt(SOL_LOCAL, LOCAL_PEERCRED, 76)
-            _version, peer_uid = struct.unpack_from("<II", cred_raw, 0)
-            pid_raw = conn.getsockopt(SOL_LOCAL, LOCAL_PEERPID, 4)
-            (peer_pid,) = struct.unpack("<i", pid_raw)
-        except OSError as exc:
-            return (False, f"getsockopt peer credentials failed: {exc}", None)
+    def verify_socket_peer(self, conn: Any) -> tuple[bool, str, ProcessSnapshot | None]:
+        cred_ok, cred_reason, peer_pid, peer_uid = extract_socket_peer_credentials(conn, self._kernel)
+        if not cred_ok:
+            return (False, cred_reason, None)
 
-        expected_uid = os.getuid()
+        expected_uid = current_process_uid()
         if peer_uid != expected_uid:
             return (False, f"UID mismatch: peer={peer_uid} expected={expected_uid}", None)
         if peer_pid <= 1:
@@ -475,23 +280,21 @@ class PeerSecurityGuard:
         except Exception as exc:
             return (False, f"Policy load failure: {exc}", snap)
 
-        allowed_exes = {os.path.realpath(p) for p in policy.get("allowed_client_executables", []) if p}
-        if not allowed_exes or snap.executable not in allowed_exes:
+        allowed_exes = {
+            normalize_exec_path(p) for p in policy.get("allowed_client_executables", []) if p
+        }
+        if not allowed_exes or normalize_exec_path(snap.executable) not in allowed_exes:
             return (False, f"Disallowed peer executable: {snap.executable}", snap)
 
         raw_script = str(policy.get("allowed_client_script") or "").strip()
         if not raw_script:
             return (False, "Policy missing allowed_client_script", snap)
-        allowed_script = os.path.realpath(raw_script)
+        allowed_script = normalize_exec_path(raw_script)
 
         argv, envp = self._kernel.read_procargs(peer_pid)
         if len(argv) != 2:
             return (False, f"Client argc={len(argv)} rejected (expected exact [node, script])", snap)
-        try:
-            script_ok = os.path.realpath(argv[1]) == allowed_script
-        except OSError:
-            script_ok = False
-        if not script_ok:
+        if normalize_exec_path(argv[1]) != allowed_script:
             return (False, "Client argv[1] does not match registered MCP server script", snap)
 
         blocked_env_prefixes = (
@@ -501,27 +304,50 @@ class PeerSecurityGuard:
             "DYLD_FRAMEWORK_PATH=",
             "DYLD_FALLBACK_LIBRARY_PATH=",
             "DYLD_FORCE_FLAT_NAMESPACE=",
+            "LD_PRELOAD=",
+            "LD_LIBRARY_PATH=",
+            "LD_AUDIT=",
         )
         for entry in envp:
+            upper_entry = entry.upper() if IS_WINDOWS else entry
             for prefix in blocked_env_prefixes:
-                if entry.startswith(prefix) and entry[len(prefix) :].strip():
+                if upper_entry.startswith(prefix) and entry[len(prefix) :].strip():
                     return (False, f"Rejected dangerous client env variable: {prefix[:-1]}", snap)
 
         parent_snap = self._kernel.inspect_process(snap.ppid)
         if parent_snap is None or parent_snap.uid != expected_uid:
             return (False, f"Parent process pid={snap.ppid} missing or UID mismatch", snap)
 
-        allowed_parents = {os.path.realpath(p) for p in policy.get("allowed_parent_paths", []) if p}
-        if not allowed_parents or parent_snap.executable not in allowed_parents:
+        allowed_parents = {
+            normalize_exec_path(p) for p in policy.get("allowed_parent_paths", []) if p
+        }
+        if not allowed_parents or normalize_exec_path(parent_snap.executable) not in allowed_parents:
             return (False, f"Disallowed parent binary: {parent_snap.executable}", snap)
 
         team_id = str(policy.get("required_team_id") or "").strip()
-        if not team_id:
+        if IS_MACOS and not team_id:
             return (False, "Policy missing required_team_id", snap)
-        ok_parent, msg_parent = self._codesign.verify(parent_snap.executable, team_id)
+        allowed_hashes = policy.get("allowed_parent_sha256")
+        ok_parent, msg_parent = self._codesign.verify(
+            parent_snap.executable,
+            team_id,
+            allowed_sha256=allowed_hashes if isinstance(allowed_hashes, list) else None,
+        )
         if not ok_parent:
             return (False, f"Parent signature rejected: {msg_parent}", snap)
 
+        if IS_MACOS or policy.get("allowed_app_bundles"):
+            return self._verify_macos_bundle_ancestry(policy, team_id, snap, parent_snap)
+
+        return (True, "verified", snap)
+
+    def _verify_macos_bundle_ancestry(
+        self,
+        policy: dict[str, Any],
+        team_id: str,
+        snap: ProcessSnapshot,
+        parent_snap: ProcessSnapshot,
+    ) -> tuple[bool, str, ProcessSnapshot | None]:
         raw_bundles = [b for b in policy.get("allowed_app_bundles", []) if b]
         if not raw_bundles:
             return (False, "Policy missing allowed_app_bundles", snap)
@@ -550,7 +376,6 @@ class PeerSecurityGuard:
                     f"Grandparent outside allowed .app bundle: {grand_snap.executable}",
                     snap,
                 )
-
         return (True, "verified", snap)
 
     def verify_token_and_recheck_birth(self, provided_token: str, initial_snap: ProcessSnapshot) -> tuple[bool, str]:
@@ -568,7 +393,7 @@ class PeerSecurityGuard:
             current_snap is None
             or current_snap.birth_sec != initial_snap.birth_sec
             or current_snap.birth_usec != initial_snap.birth_usec
-            or current_snap.executable != initial_snap.executable
+            or normalize_exec_path(current_snap.executable) != normalize_exec_path(initial_snap.executable)
         ):
             return (False, "Peer process identity changed during handshake (TOCTOU blocked)")
 
@@ -592,7 +417,12 @@ class AntigravityHubClient:
         self._ag_dir = os.path.join(self._home, ".gemini", "antigravity")
         self._projects_dir = os.path.join(self._home, ".gemini", "config", "projects")
         self._pending_msg_root = os.path.join(self._home, ".gemini", "chrome-bridge", "pending-messages")
-        self._agentapi_bin = os.path.join(self._ag_dir, "bin", "agentapi")
+        agentapi_name = "agentapi.exe" if IS_WINDOWS else "agentapi"
+        self._agentapi_bin = os.path.join(self._ag_dir, "bin", agentapi_name)
+        if IS_WINDOWS and not os.path.isfile(self._agentapi_bin):
+            alt_bin = os.path.join(self._ag_dir, "bin", "agentapi")
+            if os.path.isfile(alt_bin):
+                self._agentapi_bin = alt_bin
         self._kernel = kernel
         self._codesign = codesign
         self._guard = guard
@@ -1434,8 +1264,12 @@ class AntigravityHubClient:
         jpeg_quality: int = 90,
     ) -> bytes | None:
         sips_bin = "/usr/bin/sips"
-        if not os.path.isfile(sips_bin):
+        magick_bin = shutil.which("magick") or ("" if IS_WINDOWS else (shutil.which("convert") or ""))
+        heif_bin = shutil.which("heif-convert") or ""
+        ffmpeg_bin = shutil.which("ffmpeg") or ""
+        if not (os.path.isfile(sips_bin) or magick_bin or heif_bin or ffmpeg_bin):
             return None
+
         safe_ext = src_ext if SAFE_EXT_RE.match(src_ext) else ".img"
         fd_in, tmp_in = tempfile.mkstemp(prefix=".ag_in_", suffix=safe_ext, dir=work_dir)
         fd_out, tmp_out = tempfile.mkstemp(prefix=".ag_out_", suffix=".jpg", dir=work_dir)
@@ -1445,26 +1279,64 @@ class AntigravityHubClient:
                 fh.write(raw_bytes)
             os.chmod(tmp_in, 0o600)
             os.chmod(tmp_out, 0o600)
-            cmd = [
-                sips_bin,
-                "-s",
-                "format",
-                "jpeg",
-                "-s",
-                "formatOptions",
-                str(jpeg_quality),
-                "-Z",
-                str(max_edge_px),
-                tmp_in,
-                "--out",
-                tmp_out,
-            ]
-            proc = subprocess.run(cmd, capture_output=True, timeout=10)
-            if proc.returncode == 0 and os.path.isfile(tmp_out) and os.path.getsize(tmp_out) > 0:
-                with open(tmp_out, "rb") as out_fh:
-                    return out_fh.read()
-        except Exception:
-            return None
+
+            commands: list[list[str]] = []
+            if os.path.isfile(sips_bin):
+                commands.append(
+                    [
+                        sips_bin,
+                        "-s",
+                        "format",
+                        "jpeg",
+                        "-s",
+                        "formatOptions",
+                        str(jpeg_quality),
+                        "-Z",
+                        str(max_edge_px),
+                        tmp_in,
+                        "--out",
+                        tmp_out,
+                    ]
+                )
+            if magick_bin:
+                commands.append(
+                    [
+                        magick_bin,
+                        tmp_in,
+                        "-resize",
+                        f"{max_edge_px}x{max_edge_px}>",
+                        "-quality",
+                        str(jpeg_quality),
+                        tmp_out,
+                    ]
+                )
+            if heif_bin and safe_ext in (".heic", ".heif", ".hif", ".avif"):
+                commands.append([heif_bin, "-q", str(jpeg_quality), tmp_in, tmp_out])
+            if ffmpeg_bin:
+                commands.append(
+                    [
+                        ffmpeg_bin,
+                        "-y",
+                        "-loglevel",
+                        "error",
+                        "-i",
+                        tmp_in,
+                        "-vf",
+                        f"scale='min({max_edge_px},iw)':'min({max_edge_px},ih)':force_original_aspect_ratio=decrease",
+                        "-frames:v",
+                        "1",
+                        tmp_out,
+                    ]
+                )
+
+            for cmd in commands:
+                try:
+                    proc = subprocess.run(cmd, capture_output=True, timeout=10)
+                    if proc.returncode == 0 and os.path.isfile(tmp_out) and os.path.getsize(tmp_out) > 0:
+                        with open(tmp_out, "rb") as out_fh:
+                            return out_fh.read()
+                except Exception:
+                    continue
         finally:
             AntigravityHubClient._unlink_quiet(tmp_in)
             AntigravityHubClient._unlink_quiet(tmp_out)
@@ -1770,7 +1642,7 @@ class AntigravityHubClient:
         if not saved_attachments:
             return ("", "")
         links_block = "\n".join(
-            f"[Attached: {att['name']}](file://{urllib.parse.quote(att['path'], safe='/._-~:')})"
+            f"[Attached: {att['name']}]({Path(att['path']).as_uri()})"
             for att in saved_attachments
         )
         att_lines = "\n".join(
@@ -1781,7 +1653,7 @@ class AntigravityHubClient:
             f"<ATTACHMENT_INSTRUCTION>\n"
             f"The user uploaded {len(saved_attachments)} file(s):\n{att_lines}\n"
             f"Immediately call read_file on each image/PDF/audio/video/text file path above "
-            f"(or inspect Office/archive/binary containers via python3 / textutil) before responding.\n"
+            f"(or inspect Office/archive/binary containers via python) before responding.\n"
             f"</ATTACHMENT_INSTRUCTION>"
         )
         return (links_block, instruction)
@@ -1822,12 +1694,16 @@ class AntigravityHubClient:
         queued_path: str,
         saved_attachments: list[dict[str, Any]],
     ) -> None:
-        env = {
+        env: dict[str, str] = {
             "HOME": self._home,
-            "PATH": "/usr/bin:/bin",
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin") if IS_WINDOWS else "/usr/bin:/bin",
             "ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{hub['httpPort']}",
             "ANTIGRAVITY_CSRF_TOKEN": str(hub["csrfToken"]),
         }
+        if IS_WINDOWS:
+            for key in ("SYSTEMROOT", "WINDIR", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"):
+                if os.environ.get(key):
+                    env[key] = os.environ[key]
         try:
             proc = subprocess.run(
                 [self._agentapi_bin, "send-message", target_id, outbound_message],
@@ -2049,26 +1925,53 @@ class AntigravityHubClient:
 
     @staticmethod
     def open_desktop_app() -> dict[str, Any]:
-        candidates = [
-            "/Applications/Antigravity.app",
-            os.path.join(os.path.expanduser("~"), "Applications", "Antigravity.app"),
-        ]
-        for app_path in candidates:
-            if os.path.exists(app_path):
-                subprocess.run(["/usr/bin/open", "-a", app_path], check=False, timeout=5)
+        if IS_MACOS:
+            candidates = [
+                "/Applications/Antigravity.app",
+                os.path.join(os.path.expanduser("~"), "Applications", "Antigravity.app"),
+            ]
+            for app_path in candidates:
+                if os.path.exists(app_path):
+                    subprocess.run(["/usr/bin/open", "-a", app_path], check=False, timeout=5)
+                    return {"opened": True}
+            proc = subprocess.run(
+                ["/usr/bin/open", "-b", "com.google.antigravity"],
+                capture_output=True,
+                check=False,
+                timeout=5,
+            )
+            if proc.returncode == 0:
                 return {"opened": True}
-        proc = subprocess.run(
-            ["/usr/bin/open", "-b", "com.google.antigravity"],
-            capture_output=True,
-            check=False,
-            timeout=5,
-        )
-        if proc.returncode == 0:
-            return {"opened": True}
-        raise RuntimeError("Google Antigravity.app was not found in /Applications or ~/Applications")
+            raise RuntimeError("Google Antigravity.app was not found in /Applications or ~/Applications")
+
+        if IS_WINDOWS:
+            win_candidates = [
+                os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Antigravity", "Antigravity.exe"),
+                os.path.join(os.environ.get("ProgramFiles", ""), "Antigravity", "Antigravity.exe"),
+                shutil.which("antigravity") or "",
+            ]
+            for exe_path in win_candidates:
+                if exe_path and os.path.isfile(exe_path):
+                    subprocess.Popen([exe_path], close_fds=True)
+                    return {"opened": True}
+            raise RuntimeError("Google Antigravity executable was not found on Windows")
+
+        linux_candidates = [
+            shutil.which("antigravity") or "",
+            "/usr/bin/antigravity",
+            "/opt/Antigravity/antigravity",
+            "/opt/google/antigravity/antigravity",
+            os.path.join(os.path.expanduser("~"), ".local", "bin", "antigravity"),
+        ]
+        for bin_path in linux_candidates:
+            if bin_path and os.path.isfile(bin_path) and os.access(bin_path, os.X_OK):
+                subprocess.Popen([bin_path], start_new_session=True, close_fds=True)
+                return {"opened": True}
+        raise RuntimeError("Google Antigravity binary was not found on Linux")
 
     def _discover_verified_hub(self) -> dict[str, Any] | None:
         now = time.time()
+        expected_uid = current_process_uid()
         with self._hub_cache_lock:
             cached = self._hub_cache
         if cached is not None:
@@ -2077,7 +1980,7 @@ class AntigravityHubClient:
                 snap = self._kernel.inspect_process(c_pid)
                 if (
                     snap is not None
-                    and snap.uid == os.getuid()
+                    and snap.uid == expected_uid
                     and snap.birth_sec == c_bsec
                     and snap.birth_usec == c_busec
                 ):
@@ -2097,12 +2000,15 @@ class AntigravityHubClient:
         except Exception:
             return None
 
-        allowed_parents = {os.path.realpath(p) for p in policy.get("allowed_parent_paths", []) if p}
+        allowed_parents = {
+            normalize_exec_path(p) for p in policy.get("allowed_parent_paths", []) if p
+        }
         if not allowed_parents:
             return None
         team_id = str(policy.get("required_team_id") or "").strip()
-        if not team_id:
+        if IS_MACOS and not team_id:
             return None
+        allowed_hashes = policy.get("allowed_parent_sha256")
 
         for hub_file in candidates:
             try:
@@ -2115,11 +2021,15 @@ class AntigravityHubClient:
                     continue
 
                 snap = self._kernel.inspect_process(pid)
-                if snap is None or snap.uid != os.getuid():
+                if snap is None or snap.uid != expected_uid:
                     continue
-                if snap.executable not in allowed_parents:
+                if normalize_exec_path(snap.executable) not in allowed_parents:
                     continue
-                sig_ok, _ = self._codesign.verify(snap.executable, team_id)
+                sig_ok, _ = self._codesign.verify(
+                    snap.executable,
+                    team_id,
+                    allowed_sha256=allowed_hashes if isinstance(allowed_hashes, list) else None,
+                )
                 if not sig_ok:
                     continue
                 resolved_hub = {"pid": pid, "httpPort": port, "csrfToken": csrf}
@@ -2495,7 +2405,7 @@ class AntigravityHubClient:
                 if not isinstance(item, dict):
                     continue
                 uri = urllib.parse.unquote(str(item.get("uri") or "").replace("file://", "").strip())
-                mid = os.path.basename(uri)
+                mid = os.path.basename(uri.replace("\\", "/"))
                 if not MEDIA_FILENAME_RE.match(mid) or mid in seen_ids:
                     continue
                 seen_ids.add(mid)
@@ -2567,6 +2477,12 @@ class NativeMessagingPipe:
 
     def __init__(self) -> None:
         self._write_lock = threading.Lock()
+        if IS_WINDOWS:
+            for stream in (sys.stdin, sys.stdout):
+                try:
+                    msvcrt.setmode(stream.fileno(), os.O_BINARY)
+                except (OSError, AttributeError, io.UnsupportedOperation):
+                    pass
 
     def send(self, payload: dict[str, Any]) -> None:
         encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
@@ -2610,12 +2526,19 @@ class NativeMessagingPipe:
 class NativeBridgeBroker:
     """Multiplexes verified local MCP socket clients and Side Panel host RPCs."""
 
-    def __init__(self, runtime_dir: str) -> None:
+    def __init__(self, runtime_dir: str, ipc_endpoint: str | None = None) -> None:
         self._runtime_dir = runtime_dir
-        self._sock_path = os.path.join(runtime_dir, "bridge.sock")
+        default_home = os.path.expanduser("~")
+        if ipc_endpoint:
+            self._sock_path = ipc_endpoint
+        elif IS_WINDOWS:
+            self._sock_path = resolve_default_ipc_endpoint(default_home)
+        else:
+            self._sock_path = os.path.join(runtime_dir, "bridge.sock")
         self._lock_path = os.path.join(runtime_dir, "bridge.lock")
+        self._broker_lock = CrossPlatformFileLock(self._lock_path)
         self._logger = RotatingAuditLogger(os.path.join(runtime_dir, "native-host.log"))
-        self._kernel = DarwinKernelInspector()
+        self._kernel = create_kernel_inspector()
         self._codesign = CodeSignatureVerifier()
         self._guard = PeerSecurityGuard(
             policy_path=os.path.join(runtime_dir, "policy.json"),
@@ -2635,27 +2558,13 @@ class NativeBridgeBroker:
         self._pending: dict[str, dict[str, Any]] = {}
         self._seq = 0
 
-        self._lock_fd: int | None = None
-        self._srv_sock: socket.socket | None = None
+        self._srv_sock: Any = None
         self._sock_inode: int | None = None
         self._shutdown_lock = threading.Lock()
         self._stopping = False
 
     def _acquire_broker_lock(self) -> bool:
-        fd = os.open(self._lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            os.chmod(self._lock_path, 0o600)
-        except OSError:
-            pass
-        for _ in range(15):
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                self._lock_fd = fd
-                return True
-            except BlockingIOError:
-                time.sleep(0.1)
-        os.close(fd)
-        return False
+        return self._broker_lock.acquire()
 
     def run(self) -> None:
         os.makedirs(self._runtime_dir, mode=0o700, exist_ok=True)
@@ -2668,26 +2577,14 @@ class NativeBridgeBroker:
             self._logger.write("Another NativeBridgeBroker instance holds bridge.lock; exiting")
             return
 
-        signal.signal(signal.SIGTERM, lambda *_: self.shutdown(0))
+        if hasattr(signal, "SIGTERM"):
+            signal.signal(signal.SIGTERM, lambda *_: self.shutdown(0))
         signal.signal(signal.SIGINT, lambda *_: self.shutdown(0))
 
-        try:
-            os.unlink(self._sock_path)
-        except FileNotFoundError:
-            pass
-
-        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        prev_umask = os.umask(0o177)
-        try:
-            srv.bind(self._sock_path)
-        finally:
-            os.umask(prev_umask)
-        os.chmod(self._sock_path, 0o600)
-
-        self._sock_inode = os.stat(self._sock_path).st_ino
-        srv.listen(16)
+        srv, sock_inode = create_ipc_listener(self._sock_path)
+        self._sock_inode = sock_inode
         self._srv_sock = srv
-        self._logger.write(f"Native broker v3.5.2 listening on {self._sock_path}")
+        self._logger.write(f"Native broker v3.6.0 listening on {self._sock_path}")
 
         self._hub_client.warm_caches_async()
         threading.Thread(target=self._accept_loop, args=(srv,), daemon=True).start()
@@ -2715,13 +2612,7 @@ class NativeBridgeBroker:
                 os.unlink(self._sock_path)
         except OSError:
             pass
-        try:
-            if self._lock_fd is not None:
-                fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
-                os.close(self._lock_fd)
-                self._lock_fd = None
-        except OSError:
-            pass
+        self._broker_lock.release()
         self._logger.write("Native broker exited cleanly")
         os._exit(exit_code)
 

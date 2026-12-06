@@ -1,9 +1,10 @@
 # Antigravity for Chrome
 
 [![CI](https://github.com/isaev4lex/antigravity-chrome/actions/workflows/ci.yml/badge.svg)](https://github.com/isaev4lex/antigravity-chrome/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/isaev4lex/antigravity-chrome)](https://github.com/isaev4lex/antigravity-chrome/releases/latest)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-A clean-room, OWASP-hardened Manifest V3 Chrome extension, Chrome Side Panel, Gemini Sapphire live HUD, and Native Messaging MCP server that connects **Google Antigravity** directly to a user's live signed-in Google Chrome session **with zero TCP ports, zero remote debugging, and zero third-party dependencies**.
+A clean-room, OWASP-hardened Manifest V3 Chrome extension, Chrome Side Panel, Gemini Sapphire live HUD, and Native Messaging MCP server for **macOS, Linux, and Windows** that connects **Google Antigravity** directly to a user's live signed-in Google Chrome session **with zero TCP ports, zero remote debugging, and zero third-party dependencies**.
 
 ## Why This Exists
 
@@ -11,14 +12,14 @@ Standard browser automation workflows force an unacceptable security and UX trad
 - Turning on `chrome://inspect/#remote-debugging` (`--remote-debugging-port`) opens a local TCP debugging endpoint reachable by other local user-space processes, or
 - Falling back to an isolated headless/webview browser discards the user's existing authenticated sessions, cookies, hardware passkeys, and tab organization.
 
-**Antigravity for Chrome** replaces TCP remote debugging with Chrome's Native Messaging pipeline bridged over an atomic `0600` Unix domain socket verified directly against macOS XNU kernel process tables and Apple Developer ID code signatures.
+**Antigravity for Chrome** replaces TCP remote debugging with Chrome's Native Messaging pipeline bridged over an OS-locked local IPC channel (`0600` Unix domain socket on macOS/Linux; current-user SDDL `OVERLAPPED` Named Pipe on Windows) verified directly against OS kernel process tables and binary signatures.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-  AG["Antigravity.app\n(language_server, signed EQHXZ8M8AV)"] -->|stdio JSON-RPC 2.0| MCP["mcp-server.mjs\n(PersistentBridgeClient, 24 tools)"]
-  MCP -->|0600 Unix Socket\nLOCAL_PEERPID + proc_pidinfo + KERN_PROCARGS2\n+ codesign + 256-bit CSPRNG token| NH["native-host.py\n(NativeBridgeBroker)"]
+  AG["Google Antigravity\n(language_server on macOS / Linux / Windows)"] -->|stdio JSON-RPC 2.0| MCP["mcp-server.mjs\n(PersistentBridgeClient, 24 tools)"]
+  MCP -->|0600 Unix Socket or SDDL Named Pipe\nKernel PID/UID/SID + argv/envp + Signature\n+ 256-bit CSPRNG token| NH["native-host.py\n(NativeBridgeBroker)"]
   NH -->|Chrome Native Messaging\n32-bit LE length-prefixed stdio| EXT["Antigravity MV3 Extension\n(Capability Membrane + Side Panel + HUD)"]
 ```
 
@@ -48,7 +49,9 @@ extension/
     ├── markdown.js                    # Pure-DOM Markdown & code-block renderer (zero .innerHTML)
     └── sidepanel.js                   # PanelPortConnection + single-bubble turn coalescing Side Panel
 server/
-├── native-host.py                     # DarwinKernelInspector (proc_pidinfo + KERN_PROCARGS2) + NativeBridgeBroker
+├── native-host.py                     # NativeBridgeBroker + AntigravityHubClient + PeerSecurityGuard
+├── platform_security.py               # Cross-platform kernel inspectors (XNU / Linux /proc / Win32) & signature verifiers
+├── win32_ipc.py                       # Windows SDDL OVERLAPPED Named Pipe + NT PEB / WinVerifyTrust inspector
 ├── mcp-server.mjs                     # SchemaGuard + ScreenshotFileGuard + PersistentBridgeClient + McpStdioServer
 └── pre-invocation-hook.py             # Antigravity PreInvocation hook injecting visible USER_INPUT steps from Side Panel
 plugin/
@@ -56,8 +59,14 @@ plugin/
 ├── hooks.json                         # PreInvocation hook registration for Chrome Side Panel user messages
 ├── rules/chrome-usage.md              # Mandatory visual-first & tab-group-isolation usage rules
 └── skills/chrome-bridge/SKILL.md      # Tool reference skill
+scripts/
+├── test.py                            # Cross-platform Python/Node syntax, AST, and security test runner
+├── test.sh                            # POSIX wrapper for scripts/test.py
+└── package_release.py                 # Deterministic release archive & SHA-256 builder
+install.sh / uninstall.sh              # macOS & Linux installer and uninstaller
+install.ps1 / uninstall.ps1            # Windows PowerShell installer and uninstaller
 tests/
-├── test_server_security.py            # Kernel inspector, peer auth, transcript coalescing & HEIC media tests
+├── test_server_security.py            # Cross-platform kernel inspector, peer auth, transcript & media tests
 └── test_extension_security.mjs        # Capability membrane, SSRF/CDP policy, focus & isolation tests
 ```
 
@@ -67,7 +76,7 @@ See [SECURITY.md](SECURITY.md) for the full threat model and vulnerability discl
 
 | Category | Threat Mitigated | Control Implemented |
 | :--- | :--- | :--- |
-| **A01: Broken Access Control** | Unauthorized local processes connecting to Chrome; agent or module accessing private non-grouped browser tabs or another conversation's tabs; static content scripts running in personal tabs; subframe spoofing; arbitrary file write via screenshots | Kernel `LOCAL_PEERCRED` + `LOCAL_PEERPID` + `proc_pidinfo` + `KERN_PROCARGS2` (`argv` + `NODE_OPTIONS`/`DYLD_*` env validation) + `codesign` (`EQHXZ8M8AV`, `com.google.antigravity`); **Non-Bypassable Object-Capability Membrane (`GroupCapabilityEnforcer`)** sealing `chrome.tabs`, `chrome.windows`, `chrome.tabGroups`, `chrome.scripting`, and `chrome.debugger` (`writable: false, configurable: false`) at Service Worker startup so non-grouped tabs cannot be scripted, debugged, screenshotted, seized, or have their URLs/titles read; **Zero Static Content Scripts** + full `AG_CONTENT_TEARDOWN` on ungroup; **1:1 Fail-Closed Conversation-to-Tab-Group Isolation**; strict `SenderOriginGuard`; `ScreenshotFileGuard` realpath & pre-`mkdirSync` protected-dir check |
+| **A01: Broken Access Control** | Unauthorized local processes connecting to Chrome; agent or module accessing private non-grouped browser tabs or another conversation's tabs; static content scripts running in personal tabs; subframe spoofing; arbitrary file write via screenshots | Cross-platform kernel peer verification (`LOCAL_PEERPID` + `proc_pidinfo` + `KERN_PROCARGS2` + `codesign` on macOS; `SO_PEERCRED` + `/proc/<pid>` + root/SHA-256 verification on Linux; SDDL Named Pipe + `GetNamedPipeClientProcessId` + NT PEB + `WinVerifyTrust`/SHA-256 on Windows; `NODE_OPTIONS`/`DYLD_*`/`LD_PRELOAD` blocking); **Non-Bypassable Object-Capability Membrane (`GroupCapabilityEnforcer`)** sealing `chrome.tabs`, `chrome.windows`, `chrome.tabGroups`, `chrome.scripting`, and `chrome.debugger` (`writable: false, configurable: false`) at Service Worker startup so non-grouped tabs cannot be scripted, debugged, screenshotted, seized, or have their URLs/titles read; **Zero Static Content Scripts** + full `AG_CONTENT_TEARDOWN` on ungroup; **1:1 Fail-Closed Conversation-to-Tab-Group Isolation**; strict `SenderOriginGuard`; `ScreenshotFileGuard` realpath & pre-`mkdirSync` protected-dir check across macOS, Linux, and Windows |
 | **A02: Cryptographic Failures** | Socket/token race conditions (`umask` exposure) or timing attacks; sensitive input leakage | `bridge.sock` guarded by `bridge.lock` (`flock`) and bound under `os.umask(0o177)` (`0600` at inode creation); `secret.token` created via `os.open(..., 0o600)`; 256-bit `secrets.token_hex(32)` verified via `hmac.compare_digest` + post-auth kernel birth-timestamp TOCTOU re-check; automatic password/OTP/card redaction in DOM tree, HUD, and logs |
 | **A03: Injection** | DOM XSS in Side Panel / HUD; prototype pollution; selector script injection; webpage prompt injection | Zero `.innerHTML` across entire codebase; strict `extension_pages` CSP (`script-src 'self'; object-src 'none'`); `SchemaGuard` & `PayloadSanitizer` strip `__proto__`/`constructor`/`prototype`; parameterized `executeScript` / message passing; `<untrusted_webpage_content>` framing |
 | **A04: Insecure Design** | Local file exfiltration, cross-domain `HttpOnly` cookie theft, storage theft, focus hijacking, or cross-target escape via raw CDP | `CdpCommandGuard` blocks `DOM.setFileInputFiles`, `Storage.*`, `IndexedDB.*`, `CacheStorage.*`, `ServiceWorker.*`, `IO.*`, `FileSystem.*`, `Network.getAllCookies`, `Network.getCookies`, `Network.clearBrowserCookies`, `Browser.*`, `Target.*`, `Fetch.*`, `Page.setDownloadBehavior`, `Page.setBypassCSP`, `Page.bringToFront`, and `Security.setIgnoreCertificateErrors` |
@@ -88,8 +97,8 @@ See [SECURITY.md](SECURITY.md) for the full threat model and vulnerability discl
   - Multi-step browser turns coalesce intermediate tool invocations and progress notes into a single assistant card with an expandable `N actions` trace and one final response.
 - **Real Antigravity Model Catalog & Live 5h / 7d Quotas:**
   - Dynamically fetches your account's live model catalog, canonical effort tiers, and remaining 5-hour (`5h`) and weekly (`7d`) quotas directly from the verified local `LanguageServerService` (`GetAvailableModels`, `GetCascadeModelConfigData`, `RetrieveUserQuotaSummary`) in ~3 ms with zero hardcoded model IDs and zero standalone CLI subprocesses touching macOS Keychain.
-- **Universal File & Photo Uploads (`+`, Drag & Drop, `⌘V` Paste, `.HEIC` / RAW Support):**
-  - Attach screenshots, Apple `.HEIC` / `.HEIF` / `.AVIF` / `.JXL` / `.TIFF` / `.BMP` / Camera RAW photos (transcoded automatically via macOS `/usr/bin/sips` for instant composer thumbnails and model vision), PDFs, Office docs, audio, video, code, or extensionless dotfiles (`Dockerfile`, `Makefile`, `.gitignore`).
+- **Universal File & Photo Uploads (`+`, Drag & Drop, `⌘V` / `Ctrl+V` Paste, `.HEIC` / RAW Support):**
+  - Attach screenshots, `.HEIC` / `.HEIF` / `.AVIF` / `.JXL` / `.TIFF` / `.BMP` / Camera RAW photos (transcoded automatically via macOS `/usr/bin/sips` or Linux/Windows `magick` / `heif-convert` / `ffmpeg` when installed), PDFs, Office docs, audio, video, code, or extensionless dotfiles (`Dockerfile`, `Makefile`, `.gitignore`).
   - Only dangerous executable/installer binaries (`.exe`, `.dmg`, `.pkg`, `.app`, `.dylib`, etc.) are blocked.
 - **Smart In-Group Tab Deduplication & Mechanical Zero Focus Stealing:**
   - `chrome_open_tab` automatically detects and reuses any already-open tab inside the conversation's blue Tab Group matching the target page (canonicalizing trailing slashes, `www.`, HSTS upgrades, SPA boot hashes, locale homepages, and both pre- and post-redirect URLs) so duplicate tabs never pile up.
@@ -100,12 +109,16 @@ See [SECURITY.md](SECURITY.md) for the full threat model and vulnerability discl
 
 ## Requirements
 
-- **macOS** (Apple Silicon or Intel, macOS 13+)
-- **Google Antigravity** installed in `/Applications/Antigravity.app` or `~/Applications/Antigravity.app`
-- **Google Chrome** 116+ (Stable, Beta, Canary, Chrome for Testing, or Chromium)
+- **Operating System:** **macOS** 13+ (Apple Silicon or Intel), **Linux** (x86_64 or ARM64), or **Windows** 10/11 (x64 or ARM64)
+- **Google Antigravity** desktop installation
+- **Google Chrome** 116+ (Stable, Beta, Canary, Dev, or Chromium)
 - **Python** 3.9+ and **Node.js** 18+ (standard library only; zero npm or PyPI packages)
 
-## Quick Install (macOS)
+## Quick Install
+
+You can either download the latest pre-packaged archive (`antigravity-chrome-v*.zip` or `.tar.gz`, verified against `SHA256SUMS.txt`) from [**GitHub Releases**](https://github.com/isaev4lex/antigravity-chrome/releases/latest) or clone the repository directly.
+
+### macOS & Linux
 
 ```bash
 git clone https://github.com/isaev4lex/antigravity-chrome.git
@@ -114,20 +127,33 @@ chmod +x install.sh uninstall.sh scripts/test.sh
 ./install.sh
 ```
 
-Then in Google Chrome:
+### Windows (PowerShell)
+
+```powershell
+git clone https://github.com/isaev4lex/antigravity-chrome.git
+cd antigravity-chrome
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+### Load the Extension in Google Chrome
+
 1. Open `chrome://extensions` and enable **Developer mode**.
-2. Click **Load unpacked** and select `~/.gemini/config/plugins/chrome-bridge/extension`.
+2. Click **Load unpacked** and select:
+   - **macOS / Linux:** `~/.gemini/config/plugins/chrome-bridge/extension`
+   - **Windows:** `%USERPROFILE%\.gemini\config\plugins\chrome-bridge\extension`
 3. Restart or refresh MCP servers in **Google Antigravity** so `chrome-bridge_local_chrome` loads.
 
-To uninstall cleanly at any time:
-```bash
-./uninstall.sh
-```
+### Uninstall
+
+- **macOS & Linux:** `./uninstall.sh`
+- **Windows:** `powershell -ExecutionPolicy Bypass -File .\uninstall.ps1`
 
 ## Running the Security & Unit Test Suite
 
 ```bash
-./scripts/test.sh
+# macOS, Linux, or Windows:
+python3 scripts/test.py
+# (or `python scripts/test.py` on Windows, or `./scripts/test.sh` on macOS/Linux)
 ```
 
 ## Keyboard Shortcuts

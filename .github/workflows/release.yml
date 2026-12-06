@@ -1,0 +1,106 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish GitHub Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify tag matches manifest version
+        run: |
+          python3 - <<'PY'
+          import json, os
+          tag = os.environ["GITHUB_REF_NAME"]
+          with open("extension/manifest.json", "r", encoding="utf-8") as fh:
+              ver = "v" + json.load(fh)["version"].strip()
+          if tag != ver:
+              raise SystemExit(f"Git tag {tag} does not match manifest version {ver}")
+          PY
+
+      - name: Run full test suite before packaging
+        run: python3 scripts/test.py
+
+      - name: Build deterministic release archives & SHA256SUMS
+        run: python3 scripts/package_release.py
+
+      - name: Generate release notes
+        run: |
+          python3 - <<'PY'
+          import os
+          tag = os.environ["GITHUB_REF_NAME"]
+          with open("dist/SHA256SUMS.txt", "r", encoding="utf-8") as fh:
+              sums = fh.read().strip()
+          notes = "\n".join([
+              f"## Antigravity for Chrome {tag} (macOS, Linux & Windows)",
+              "",
+              "Zero-TCP, OWASP-hardened Google Chrome MV3 extension, Chrome Side Panel, Gemini Sapphire live HUD, and Native Messaging MCP server for **macOS, Linux, and Windows**.",
+              "",
+              "### Highlights",
+              "- **Full Cross-Platform OS Kernel Isolation (macOS + Linux + Windows):**",
+              "  - **macOS:** Atomic `0600` Unix domain socket verified via XNU `LOCAL_PEERCRED`/`LOCAL_PEERPID`, `proc_pidinfo`, `KERN_PROCARGS2`, and Apple `codesign` (`EQHXZ8M8AV`).",
+              "  - **Linux:** Atomic `0600` Unix domain socket verified via `SO_PEERCRED`, `/proc/<pid>/{stat,exe,cmdline,environ}` (with `comm` parenthesis-spoofing and `(deleted)` binary protection), `LD_PRELOAD`/`LD_LIBRARY_PATH`/`LD_AUDIT` blocking, and root/SHA-256 binary verification (`./install.sh`).",
+              r"  - **Windows:** Full-duplex `OVERLAPPED` Named Pipe (`\\.\pipe\ag-chrome-bridge-<hash>`) protected by an explicit current-user SDDL DACL + `PIPE_REJECT_REMOTE_CLIENTS`, `GetNamedPipeClientProcessId`, NT PEB command-line/environment verification, and Microsoft Authenticode `WinVerifyTrust` / SHA-256 verification (`install.ps1` / `uninstall.ps1`).",
+              "- **Smart In-Group Tab Deduplication & Mechanical Zero Focus Stealing:** Automatically reuses open tabs inside each conversation's blue Chrome Tab Group (including across redirects, SPA boot hashes, and locale roots) and runs strictly in the background without switching your active tab.",
+              "- **Zero Supply-Chain Dependencies:** `0` npm packages and `0` PyPI packages.",
+              "",
+              "### Release Assets",
+              f"- `antigravity-chrome-{tag}.zip` - Full cross-platform bundle (extension, MCP server, plugin, `install.sh`, `install.ps1`)",
+              f"- `antigravity-chrome-{tag}.tar.gz` - Full POSIX tarball bundle for macOS & Linux",
+              f"- `antigravity-chrome-extension-{tag}.zip` - Standalone unpacked Chrome MV3 extension bundle",
+              "- `SHA256SUMS.txt` - SHA-256 checksums for all release archives",
+              "",
+              "### Checksums (`SHA256SUMS.txt`)",
+              "```text",
+              sums,
+              "```",
+              "",
+          ])
+          with open("dist/RELEASE_NOTES.md", "w", encoding="utf-8") as fh:
+              fh.write(notes)
+          PY
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              "dist/antigravity-chrome-${TAG}.zip" \
+              "dist/antigravity-chrome-${TAG}.tar.gz" \
+              "dist/antigravity-chrome-extension-${TAG}.zip" \
+              "dist/SHA256SUMS.txt" \
+              --clobber
+            gh release edit "${TAG}" \
+              --title "${TAG} - Cross-Platform macOS, Linux & Windows Release" \
+              --notes-file dist/RELEASE_NOTES.md
+          else
+            gh release create "${TAG}" \
+              "dist/antigravity-chrome-${TAG}.zip" \
+              "dist/antigravity-chrome-${TAG}.tar.gz" \
+              "dist/antigravity-chrome-extension-${TAG}.zip" \
+              "dist/SHA256SUMS.txt" \
+              --title "${TAG} - Cross-Platform macOS, Linux & Windows Release" \
+              --notes-file dist/RELEASE_NOTES.md
+          fi

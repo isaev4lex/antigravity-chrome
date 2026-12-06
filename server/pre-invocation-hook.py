@@ -30,6 +30,7 @@ import os
 import re
 import sys
 import time
+from pathlib import Path
 from typing import Any
 import urllib.parse
 
@@ -57,12 +58,17 @@ def _load_stdin_json() -> dict[str, Any]:
         return {}
 
 
+def _owned_by_current_user(st: os.stat_result) -> bool:
+    getuid = getattr(os, "getuid", None)
+    return True if getuid is None else (st.st_uid == getuid())
+
+
 def _is_safe_regular_dir(path: str) -> bool:
     try:
         if os.path.islink(path):
             return False
         st = os.lstat(path)
-        return os.path.isdir(path) and st.st_uid == os.getuid()
+        return os.path.isdir(path) and _owned_by_current_user(st)
     except OSError:
         return False
 
@@ -148,7 +154,7 @@ def _consume_queued_messages(conversation_id: str) -> list[dict[str, Any]]:
 
         try:
             st = os.lstat(claimed)
-            if st.st_uid != os.getuid():
+            if not _owned_by_current_user(st):
                 continue
             with open(claimed, "r", encoding="utf-8") as fh:
                 item = json.load(fh)
@@ -201,7 +207,7 @@ def main() -> None:
         text = item["text"]
         attachments = item["attachments"]
         links_block = "\n".join(
-            f"[Attached: {att['name']}](file://{urllib.parse.quote(att['path'], safe='/._-~:')})"
+            f"[Attached: {att['name']}]({Path(att['path']).as_uri()})"
             for att in attachments
         )
         if text and links_block:
@@ -220,7 +226,7 @@ def main() -> None:
             sys_hint = (
                 f"The user uploaded {len(attachments)} file(s) with this message:\n"
                 f"{att_lines}\n"
-                "Immediately call read_file on each image/PDF/audio/video/text file path above (or inspect Office/archive/binary containers via python3 / textutil) before responding."
+                "Immediately call read_file on each image/PDF/audio/video/text file path above (or inspect Office/archive/binary containers via python) before responding."
             )
             inject_steps.append(
                 {

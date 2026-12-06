@@ -4,15 +4,22 @@
 
 Antigravity for Chrome bridges a desktop AI agent (`Google Antigravity`) to a user's live, authenticated Google Chrome profile. Because live browsers hold active session cookies, passkeys, and personal tabs, every boundary in this project is fail-closed by default.
 
-### 1. Zero TCP Listeners & XNU Kernel Peer Verification (`server/native-host.py`)
-- **No `--remote-debugging-port`:** No TCP or HTTP listener is ever opened.
-- **Atomic `0600` Socket:** `~/.gemini/chrome-bridge/bridge.sock` is serialized by `flock` (`bridge.lock`) and bound under `umask(0177)` so its inode permissions are `0600` before `bind()` returns.
-- **Kernel Credential & Ancestry Chain:** On every Unix socket connection, `PeerSecurityGuard` queries XNU kernel tables directly via `libSystem.B.dylib` (zero `/bin/ps` subprocesses):
-  1. `getsockopt(SOL_LOCAL, LOCAL_PEERCRED)` and `getsockopt(SOL_LOCAL, LOCAL_PEERPID)` verify peer UID matches `getuid()`.
-  2. `proc_pidinfo(PROC_PIDTBSDINFO)` + `proc_pidpath` record the peer executable, PPID, and microsecond birth time `(pbi_start_tvsec, pbi_start_tvusec)`.
-  3. `sysctl(CTL_KERN, KERN_PROCARGS2)` requires exact 2-argument invocation `[node, mcp-server.mjs]` and rejects dangerous environment injection (`NODE_OPTIONS`, `DYLD_INSERT_LIBRARIES`, `DYLD_*_PATH`).
-  4. Parent (`language_server`) and app bundle (`Antigravity.app`) signatures are verified via `/usr/bin/codesign --verify --strict` against Apple Developer Team ID `EQHXZ8M8AV` and bundle identifier `com.google.antigravity`.
-  5. Constant-time 256-bit token authentication (`hmac.compare_digest`) is followed by a second `proc_pidinfo` birth-timestamp check to defeat PID-reuse TOCTOU races.
+### 1. Zero TCP Listeners & Cross-Platform Kernel Peer Verification (`server/native-host.py`, `server/platform_security.py`, `server/win32_ipc.py`)
+- **No `--remote-debugging-port`:** No TCP or HTTP listener is ever opened on any operating system.
+- **OS-Locked Local IPC Transport:**
+  - **macOS & Linux:** `~/.gemini/chrome-bridge/bridge.sock` is serialized by `CrossPlatformFileLock` (`flock` on `bridge.lock`) and bound under `umask(0177)` so its inode permissions are `0600` before `bind()` returns.
+  - **Windows:** `\\.\pipe\ag-chrome-bridge-<sha256_home_20>` is opened as a full-duplex `FILE_FLAG_OVERLAPPED` Named Pipe with `PIPE_REJECT_REMOTE_CLIENTS` and an explicit NT Kernel SDDL DACL (`D:P(A;;GA;;;{SID})`) restricting access strictly to the current Windows user's SID.
+- **Kernel Credential, Ancestry & Signature Chain (Zero `/bin/ps` or `tasklist` Subprocesses):**
+  1. **Peer Identity:**
+     - **macOS:** `getsockopt(SOL_LOCAL, LOCAL_PEERCRED)` + `getsockopt(SOL_LOCAL, LOCAL_PEERPID)` + `proc_pidinfo(PROC_PIDTBSDINFO)` via `libSystem.B.dylib`.
+     - **Linux:** `getsockopt(SOL_SOCKET, SO_PEERCRED)` + `/proc/<pid>/{stat,exe}` parsed via `rpartition(")")` (defeating process `comm` parenthesis spoofing and rejecting ` (deleted)` unlinked binaries).
+     - **Windows:** `GetNamedPipeClientProcessId` + `OpenProcess` + `OpenProcessToken`/`ConvertSidToStringSidW` + `QueryFullProcessImageNameW` + `GetProcessTimes` (`FILETIME` 100-ns creation timestamp) + `NtQueryInformationProcess` (`InheritedFromUniqueProcessId`).
+  2. **Invocation & Environment Inspection:** Reads peer `argv` and `envp` directly from kernel/PEB memory (`KERN_PROCARGS2` on macOS, `/proc/<pid>/{cmdline,environ}` on Linux, 64-bit `RTL_USER_PROCESS_PARAMETERS` via `ReadProcessMemory` on Windows), requiring exact 2-argument `[node, mcp-server.mjs]` and rejecting runtime injection variables (`NODE_OPTIONS`, `DYLD_*`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`).
+  3. **Binary Authenticity:**
+     - **macOS:** Verifies `language_server` and `Antigravity.app` via `/usr/bin/codesign --verify --strict` against Apple Developer Team ID `EQHXZ8M8AV` and bundle identifier `com.google.antigravity`.
+     - **Linux:** Requires root-owned non-writable system binaries (`uid == 0`, no group/world write) or an install-pinned SHA-256 binary digest.
+     - **Windows:** Verifies Microsoft Authenticode signatures via `wintrust.WinVerifyTrust` (`WINTRUST_ACTION_GENERIC_VERIFY_V2`) or an install-pinned SHA-256 binary digest.
+  4. **TOCTOU Birth Recheck:** Constant-time 256-bit token authentication (`hmac.compare_digest`) is followed by a second kernel process birth-timestamp check before accepting any command, defeating PID-reuse TOCTOU races across all three OS kernels.
 
 ### 2. Non-Bypassable Object-Capability Membrane (`extension/background/group-enforcer.js`)
 - At Service Worker startup, `GroupCapabilityEnforcer` captures the raw `chrome.tabs`, `chrome.windows`, `chrome.tabGroups`, `chrome.scripting`, and `chrome.debugger` bindings into ES2022 hardware-private `#` fields and seals their public methods with `{ writable: false, configurable: false }`.
