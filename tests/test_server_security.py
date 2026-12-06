@@ -898,6 +898,7 @@ class ServerSecurityTests(unittest.TestCase):
                     line = conn.recv(4096).decode("utf-8").strip()
                     ok, reason, peer_pid, peer_uid = nh.extract_socket_peer_credentials(conn, kernel)
                     conn.sendall(b'{"type":"auth_ok"}\n')
+                    conn.recv(64)
                     server_result.update(ok=ok, reason=reason, pid=peer_pid, uid=peer_uid, line=line)
                 finally:
                     conn.close()

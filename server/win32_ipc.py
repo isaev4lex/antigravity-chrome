@@ -12,6 +12,7 @@ import ctypes.wintypes as wintypes
 import os
 import socket
 import threading
+import time
 from typing import Any
 
 class _FileTime(ctypes.Structure):
@@ -450,6 +451,7 @@ class Win32PipeConnection:
         self.peer_pid = peer_pid
         self._timeout_ms: int = 0xFFFFFFFF
         self._closed = False
+        self._peer_eof = False
         self._close_lock = threading.Lock()
 
     def settimeout(self, value: float | None) -> None:
@@ -470,6 +472,7 @@ class Win32PipeConnection:
             if not ok:
                 err = ctypes.get_last_error()
                 if err in (109, 233):
+                    self._peer_eof = True
                     return b""
                 if err != 997:
                     raise OSError(err, f"NamedPipe ReadFile error {err}")
@@ -479,6 +482,7 @@ class Win32PipeConnection:
                 if not _k32.GetOverlappedResult(self._handle, ctypes.byref(ov), ctypes.byref(transferred), False):
                     err2 = ctypes.get_last_error()
                     if err2 in (109, 233, 995):
+                        self._peer_eof = True
                         return b""
                     raise OSError(err2, f"NamedPipe GetOverlappedResult error {err2}")
             return buf.raw[: transferred.value]
@@ -519,6 +523,8 @@ class Win32PipeConnection:
             if self._closed:
                 return
             self._closed = True
+            if not self._peer_eof:
+                time.sleep(0.02)
             _k32.CancelIoEx(self._handle, None)
             _k32.DisconnectNamedPipe(self._handle)
             _k32.CloseHandle(self._handle)
