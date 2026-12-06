@@ -124,7 +124,7 @@ mcp_cfg = {
             "command": node_bin,
             "args": ["${PLUGIN_ROOT}/server/mcp-server.mjs"],
             "env": {
-                "AG_CHROME_BRIDGE_VERSION": "3.6.0",
+                "AG_CHROME_BRIDGE_VERSION": "3.7.0",
                 "NODE_OPTIONS": "",
             },
         }
@@ -205,6 +205,6 @@ foreach ($regBase in @(
   Set-ItemProperty -Path $keyPath -Name "(Default)" -Value $ManifestJsonPath
 }
 
-Write-Host "Installed Antigravity for Chrome v3.6.0 at: $PluginDir"
+Write-Host "Installed Antigravity for Chrome v3.7.0 at: $PluginDir"
 Write-Host "Load unpacked extension in chrome://extensions from:"
 Write-Host "  $(Join-Path $PluginDir 'extension')"

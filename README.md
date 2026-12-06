@@ -18,7 +18,7 @@ Standard browser automation workflows force an unacceptable security and UX trad
 
 ```mermaid
 flowchart LR
-  AG["Google Antigravity\n(language_server on macOS / Linux / Windows)"] -->|stdio JSON-RPC 2.0| MCP["mcp-server.mjs\n(PersistentBridgeClient, 24 tools)"]
+  AG["Google Antigravity\n(language_server on macOS / Linux / Windows)"] -->|stdio JSON-RPC 2.0| MCP["mcp-server.mjs\n(PersistentBridgeClient, 25 tools)"]
   MCP -->|0600 Unix Socket or SDDL Named Pipe\nKernel PID/UID/SID + argv/envp + Signature\n+ 256-bit CSPRNG token| NH["native-host.py\n(NativeBridgeBroker)"]
   NH -->|Chrome Native Messaging\n32-bit LE length-prefixed stdio| EXT["Antigravity MV3 Extension\n(Capability Membrane + Side Panel + HUD)"]
 ```
@@ -39,7 +39,7 @@ extension/
 │   ├── tab-group-coordinator.js       # AsyncKeyedMutex + TabGroupCoordinator (1:1 blue Tab Groups)
 │   ├── debugger-session-pool.js       # DebuggerSessionPool (coalesced attach, 6s auto-detach, JS dialogs, console)
 │   ├── sidepanel-hub.js               # SidePanelHub (tab-scoped panel preserving group chat on close)
-│   └── action-controller.js           # BrowserActionController (24 commands + W3C DOM fallbacks)
+│   └── action-controller.js           # BrowserActionController (25 commands + parallel multi-tab engine)
 ├── content/
 │   ├── scene-graph.js                 # WeakNodeRegistry, ElementSemantics, Shadow-DOM SceneGraphEngine
 │   └── hud.js                         # Closed ShadowRoot + CSSStyleSheet + HermitePointerAnimator
@@ -100,8 +100,9 @@ See [SECURITY.md](SECURITY.md) for the full threat model and vulnerability discl
 - **Universal File & Photo Uploads (`+`, Drag & Drop, `⌘V` / `Ctrl+V` Paste, `.HEIC` / RAW Support):**
   - Attach screenshots, `.HEIC` / `.HEIF` / `.AVIF` / `.JXL` / `.TIFF` / `.BMP` / Camera RAW photos (transcoded automatically via macOS `/usr/bin/sips` or Linux/Windows `magick` / `heif-convert` / `ffmpeg` when installed), PDFs, Office docs, audio, video, code, or extensionless dotfiles (`Dockerfile`, `Makefile`, `.gitignore`).
   - Only dangerous executable/installer binaries (`.exe`, `.dmg`, `.pkg`, `.app`, `.dylib`, etc.) are blocked.
-- **Smart In-Group Tab Deduplication & Mechanical Zero Focus Stealing:**
-  - `chrome_open_tab` automatically detects and reuses any already-open tab inside the conversation's blue Tab Group matching the target page (canonicalizing trailing slashes, `www.`, HSTS upgrades, SPA boot hashes, locale homepages, and both pre- and post-redirect URLs) so duplicate tabs never pile up.
+- **Parallel Multi-Tab Fleet Execution, Smart Deduplication & Zero Focus Stealing:**
+  - `chrome_open_tabs` and lock-split `chrome_open_tab` spawn and load up to 20 background tabs concurrently in parallel inside the conversation's blue Tab Group (including child subagents via automatic parent-conversation group inheritance), while clicks, typing, key presses, and scrolling execute concurrently across hidden background tabs without dropping events.
+  - Duplicate requests for the same URL automatically coalesce and reuse the already-open grouped tab (canonicalizing trailing slashes, `www.`, HSTS upgrades, SPA boot hashes, locale homepages, and redirects) so identical tabs never pile up.
   - All agent actions (`chrome_open_tab`, `chrome_activate_tab`, `target="_blank"` / `window.open` popups triggered during agent clicks, and `Page.bringToFront` blocking) preserve your active tab and window focus 100% mechanically in the background until you choose to view a tab yourself.
   - Automatically falls back to top-frame W3C DOM synthesis and pre-/post-verified `captureAuthorizedActiveTab` when password managers or privacy extensions inject `chrome-extension://` subframes that block `chrome.debugger.attach`.
 - **Gemini Sapphire Live HUD:**
@@ -164,14 +165,15 @@ python3 scripts/test.py
 | `⌘⇧E` / `Ctrl+Shift+E` | Open and focus the Side Panel prompt input |
 | `⌘⇧X` / `Ctrl+Shift+X` | Immediately stop all active browser actions and detach debugger |
 
-## 24 MCP Tools Reference
+## 25 MCP Tools Reference
 
 | Tool | Debugger Bar | Description |
 | :--- | :---: | :--- |
 | `chrome_status` | No | Connection status, version, `isolationMode`, this conversation's blue Tab Group, grouped tab count, and open JS dialogs |
 | `chrome_list_tabs` | No | List open tabs strictly inside this conversation's own blue Tab Group (`windowId`, `urlFilter`) |
 | `chrome_group_tabs` | No | List or release tabs from this conversation's blue Tab Group (`list`, `ungroup_tab`, `ungroup_all`) |
-| `chrome_open_tab` | No | Open or reuse `http(s)` URL strictly in the background inside this conversation's blue Tab Group (auto-deduplicates existing & redirected tabs; zero focus stealing) |
+| `chrome_open_tab` | No | Open or reuse `http(s)` URL strictly in the background inside this conversation's blue Tab Group (lock-free parallel loading; auto-deduplicates same-URL & redirected tabs; zero focus stealing) |
+| `chrome_open_tabs` | No | Open 1 to 20 `http(s)` URLs simultaneously in parallel inside this conversation's blue Tab Group for concurrent multi-tab execution |
 | `chrome_navigate` | No | Navigate tab to `http(s)` URL or `"reload"` |
 | `chrome_activate_tab` | No | Background readiness check preserving the user's active tab and window focus |
 | `chrome_close_tab` | No | Close tab by `tabId` |

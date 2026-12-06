@@ -314,6 +314,8 @@ async function runTests() {
 
     const noopListener = () => ({ addListener() {}, removeListener() {} });
     const createdTabListeners = [];
+    const updatedTabListeners = [];
+    let simulateCreateLoadDelayMs = 0;
     let simulateRedirectMap = new Map();
     let createCallCount = 0;
 
@@ -406,6 +408,7 @@ async function runTests() {
             }
           }
           const finalUrl = simulateRedirectMap.get(props.url) || props.url || "about:blank";
+          const isDelayed = simulateCreateLoadDelayMs > 0;
           const created = {
             id,
             windowId: winId,
@@ -413,13 +416,24 @@ async function runTests() {
             index: mockTabs.size,
             active: Boolean(props.active),
             pinned: false,
-            status: "complete",
+            status: isDelayed ? "loading" : "complete",
             title: "New",
             url: finalUrl,
           };
           mockTabs.set(id, created);
           for (const fn of createdTabListeners) {
             fn({ ...created });
+          }
+          if (isDelayed) {
+            setTimeout(() => {
+              const live = mockTabs.get(id);
+              if (live) {
+                live.status = "complete";
+                for (const fn of updatedTabListeners) {
+                  fn(id, { status: "complete" }, { ...live });
+                }
+              }
+            }, simulateCreateLoadDelayMs);
           }
           return { ...created };
         },
@@ -479,7 +493,15 @@ async function runTests() {
           return { ok: true, result: { fallback: msg.type } };
         },
         onRemoved: noopListener(),
-        onUpdated: noopListener(),
+        onUpdated: {
+          addListener(fn) {
+            updatedTabListeners.push(fn);
+          },
+          removeListener(fn) {
+            const idx = updatedTabListeners.indexOf(fn);
+            if (idx !== -1) updatedTabListeners.splice(idx, 1);
+          },
+        },
         onActivated: noopListener(),
         onCreated: {
           addListener(fn) {
@@ -781,6 +803,53 @@ async function runTests() {
     );
     assert.equal(bgTab2.active, false);
     assert.equal(mockTabs.get(10).active, true);
+
+    // Parallel multi-tab fan-out: opening 8 slow-loading (150ms each) URLs + 1 duplicate via open_tabs
+    // must load all 8 in parallel (<600ms wall-clock vs 1200ms+ serialized) and coalesce the duplicate!
+    simulateCreateLoadDelayMs = 150;
+    const beforeFleetCreates = createCallCount;
+    const fleetStart = Date.now();
+    const fleetUrls = [
+      "https://jobs1.example.com/view/101",
+      "https://jobs2.example.com/view/102",
+      "https://jobs3.example.com/view/103",
+      "https://jobs4.example.com/view/104",
+      "https://jobs5.example.com/view/105",
+      "https://jobs6.example.com/view/106",
+      "https://jobs7.example.com/view/107",
+      "https://jobs8.example.com/view/108",
+      "https://www.jobs1.example.com/view/101/",
+    ];
+    const fleetRes = await controller.execute(
+      "open_tabs",
+      { urls: fleetUrls },
+      { conversationId: CONV_A, conversationTitle: "Chat A" }
+    );
+    const fleetElapsed = Date.now() - fleetStart;
+    simulateCreateLoadDelayMs = 0;
+
+    assert.equal(fleetRes.count, 9);
+    assert.equal(createCallCount - beforeFleetCreates, 8, "In-flight duplicate URL must coalesce onto 1 tab");
+    assert.equal(fleetRes.tabs[8].tabId, fleetRes.tabs[0].tabId);
+    assert.equal(fleetRes.tabs[8].reusedExisting, true);
+    assert.ok(
+      fleetElapsed < 750,
+      `8x150ms tabs must load in parallel (<750ms), took ${fleetElapsed}ms`
+    );
+    assert.equal(mockTabs.get(10).active, true, "Parallel fleet launch must never steal personal tab focus");
+
+    // Concurrent actions across multiple hidden background tabs (active=false) must route directly to W3C DOM scene handlers
+    sceneCalls.length = 0;
+    await Promise.all([
+      controller.execute("click", { tabId: fleetRes.tabs[0].tabId, ref: "ref_1" }, { conversationId: CONV_A }),
+      controller.execute("type", { tabId: fleetRes.tabs[1].tabId, ref: "ref_1", text: "Alex", clear: true }, { conversationId: CONV_A }),
+      controller.execute("press_key", { tabId: fleetRes.tabs[2].tabId, key: "Enter" }, { conversationId: CONV_A }),
+      controller.execute("scroll", { tabId: fleetRes.tabs[3].tabId, deltaY: 500 }, { conversationId: CONV_A }),
+    ]);
+    assert.ok(sceneCalls.some((c) => c.tabId === fleetRes.tabs[0].tabId && c.type === "AG_SCENE_CLICK"));
+    assert.ok(sceneCalls.some((c) => c.tabId === fleetRes.tabs[1].tabId && c.type === "AG_SCENE_TYPE"));
+    assert.ok(sceneCalls.some((c) => c.tabId === fleetRes.tabs[2].tabId && c.type === "AG_SCENE_PRESS_KEY"));
+    assert.ok(sceneCalls.some((c) => c.tabId === fleetRes.tabs[3].tabId && c.type === "AG_SCENE_SCROLL"));
 
     const hudSrc = fs.readFileSync(path.join(REPO_ROOT, "extension/content/hud.js"), "utf8");
     assert.equal(/mousemove/i.test(hudSrc), false);

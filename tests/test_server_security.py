@@ -341,10 +341,47 @@ class ServerSecurityTests(unittest.TestCase):
 
             client = nh.AntigravityHubClient(mock.MagicMock(), mock.MagicMock(), mock.MagicMock())
             client._ag_dir = tmp
-            client.get_conversation_title = lambda c, **_kw: {"title": f"Title-{c[:4]}"}
+            client.get_conversation_title = lambda c, **_kw: {"title": f"Title-{c[-4:]}"}
             winner_cid, winner_title = client.detect_active_browser_caller("click", {"tabId": 77, "ref": "ref_5"})
             self.assertEqual(winner_cid, cid_real)
-            self.assertEqual(winner_title, "Title-aaaa")
+            self.assertEqual(winner_title, "Title-3333")
+
+            cid_sub = "bbbbbbbb-cccc-dddd-eeee-444444444444"
+            write_tr(
+                cid_real,
+                [
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "tool_calls": [{"name": "invoke_subagent", "args": {"Role": "Portal Worker"}}],
+                    },
+                    {
+                        "type": "GENERIC",
+                        "content": json.dumps({"conversationId": cid_sub}),
+                    },
+                ],
+            )
+            batch_urls = ["https://jobs1.example.com", "https://jobs2.example.com"]
+            write_tr(
+                cid_sub,
+                [
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "tool_calls": [
+                            {
+                                "name": "call_mcp_tool",
+                                "args": {
+                                    "ServerName": "chrome-bridge_local_chrome",
+                                    "ToolName": "chrome_open_tabs",
+                                    "Arguments": {"urls": batch_urls},
+                                },
+                            }
+                        ],
+                    }
+                ],
+            )
+            sub_winner, sub_title = client.detect_active_browser_caller("open_tabs", {"urls": batch_urls})
+            self.assertEqual(sub_winner, cid_real)
+            self.assertEqual(sub_title, "Title-3333")
 
     def test_send_prompt_prevalidates_before_rpc_and_steers_running_turn(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

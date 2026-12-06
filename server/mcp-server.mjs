@@ -21,7 +21,7 @@ import os from "node:os";
 import path from "node:path";
 import url from "node:url";
 
-const SERVER_VERSION = "3.6.0";
+const SERVER_VERSION = "3.7.0";
 const RUNTIME_DIR = path.join(os.homedir(), ".gemini", "chrome-bridge");
 
 function resolveDefaultSocketEndpoint(homeDir = os.homedir(), platform = process.platform) {
@@ -514,7 +514,7 @@ class PersistentBridgeClient {
 }
 
 /**
- * Complete declarative catalog of all 24 Antigravity Chrome MCP tools.
+ * Complete declarative catalog of all 25 Antigravity Chrome MCP tools.
  */
 const TOOL_DEFINITIONS = [
   {
@@ -567,7 +567,7 @@ const TOOL_DEFINITIONS = [
     name: "chrome_open_tab",
     action: "open_tab",
     description:
-      "Open an http(s) URL strictly in the background inside this conversation's own blue Tab Group (automatically reuses and returns any existing tab in this group that already has the same page open, including across redirects; never switches or interrupts the user's active tab).",
+      "Open an http(s) URL strictly in the background inside this conversation's own blue Tab Group (lock-free parallel loading: call multiple chrome_open_tab in parallel or use chrome_open_tabs to open many portals/listings at once; reuses existing matching tabs automatically and never switches the user's active tab).",
     inputSchema: {
       type: "object",
       properties: {
@@ -582,6 +582,26 @@ const TOOL_DEFINITIONS = [
         timeoutMs: { type: "integer", description: "Load timeout in ms (default 20000)" },
       },
       required: ["url"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "chrome_open_tabs",
+    action: "open_tabs",
+    description:
+      "Open 1 to 20 http(s) URLs SIMULTANEOUSLY IN PARALLEL in the background inside this conversation's own blue Tab Group (reusing any already-open matching tabs and returning all tabIds at once so you can inspect and act across all tabs in parallel; never interrupts the user's active tab).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        urls: {
+          type: "array",
+          items: { type: "string" },
+          description: "Array of 1 to 20 http:// or https:// URLs to open concurrently in parallel",
+        },
+        waitForLoad: { type: "boolean", description: "Wait for all tabs to finish loading in parallel (default true)" },
+        timeoutMs: { type: "integer", description: "Per-tab load timeout in ms (default 20000)" },
+      },
+      required: ["urls"],
       additionalProperties: false,
     },
   },

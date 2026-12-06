@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Antigravity Chrome Native Messaging Host, Kernel-Verified Local IPC Broker,
-and Local Antigravity Conversation Bridge (v3.6.0).
+and Local Antigravity Conversation Bridge (v3.7.0).
 
 Security Architecture (OWASP Top 10 Hardened, macOS + Linux + Windows):
 - Zero TCP listeners: Binds an atomic 0600 AF_UNIX socket (macOS/Linux) or current-user-DACL Named Pipe (Windows).
@@ -24,6 +24,7 @@ License: Apache-2.0
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import glob
 import hmac
 import io
@@ -434,6 +435,8 @@ class AntigravityHubClient:
         self._catalog_refreshing = False
         self._title_cache_lock = threading.Lock()
         self._title_cache: dict[str, tuple[float, str, bool]] = {}
+        self._parent_conv_lock = threading.Lock()
+        self._parent_conv_cache: dict[str, tuple[float, str]] = {}
         self._hub_cache_lock = threading.Lock()
         self._hub_cache: tuple[float, int, int, int, dict[str, Any]] | None = None
 
@@ -560,6 +563,15 @@ class AntigravityHubClient:
                         req_val = params.get(key)
                         if req_val is not None and req_val != "" and tool_args.get(key) == req_val:
                             score += 500
+                    req_urls = params.get("urls")
+                    arg_urls = tool_args.get("urls")
+                    if (
+                        isinstance(req_urls, list)
+                        and req_urls
+                        and isinstance(arg_urls, list)
+                        and req_urls == arg_urls
+                    ):
+                        score += 500
                     if score > best_score:
                         best_score = score
                 seen_planner = True
@@ -567,6 +579,57 @@ class AntigravityHubClient:
                 break
 
         return best_score
+
+    def _find_spawning_parent_cid(self, child_cid: str, brain_dir: str) -> str:
+        needle_b = child_cid.encode("ascii")
+        now = time.time()
+        candidates: list[tuple[float, str, str]] = []
+        try:
+            for entry in os.scandir(brain_dir):
+                if not entry.is_dir() or entry.name == child_cid or not UUID_RE.match(entry.name):
+                    continue
+                tr_path = os.path.join(entry.path, ".system_generated", "logs", "transcript.jsonl")
+                try:
+                    st = os.stat(tr_path)
+                except OSError:
+                    continue
+                if now - st.st_mtime <= 86400.0:
+                    candidates.append((st.st_mtime, entry.name, tr_path))
+        except OSError:
+            return ""
+
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        for _mtime, cand_cid, tr_path in candidates[:24]:
+            try:
+                size = os.path.getsize(tr_path)
+                with open(tr_path, "rb") as fh:
+                    if size > 524288:
+                        fh.seek(size - 524288)
+                    blob = fh.read()
+                if needle_b in blob and (b"invoke_subagent" in blob or b"run_workflow" in blob):
+                    return cand_cid
+            except OSError:
+                continue
+        return ""
+
+    def _resolve_root_conversation_id(self, cid: str, brain_dir: str) -> str:
+        current = cid
+        now = time.time()
+        for _hop in range(3):
+            with self._parent_conv_lock:
+                cached = self._parent_conv_cache.get(current)
+            if cached is not None and (now - cached[0]) < 300.0:
+                parent_cid = cached[1]
+            else:
+                parent_cid = self._find_spawning_parent_cid(current, brain_dir)
+                with self._parent_conv_lock:
+                    if len(self._parent_conv_cache) > 256:
+                        self._parent_conv_cache.clear()
+                    self._parent_conv_cache[current] = (now, parent_cid)
+            if not parent_cid or parent_cid == current:
+                break
+            current = parent_cid
+        return current
 
     def detect_active_browser_caller(
         self,
@@ -576,7 +639,7 @@ class AntigravityHubClient:
         """
         Identifies which Antigravity conversationId is actively invoking Chrome MCP tools
         by parsing structured `PLANNER_RESPONSE.tool_calls` entries in recent transcripts
-        (never matching prose mentions or already-finished turns).
+        (and resolving child subagents back to their root parent conversation's Tab Group).
         """
         brain_dir = os.path.join(self._ag_dir, "brain")
         if not os.path.isdir(brain_dir):
@@ -604,7 +667,7 @@ class AntigravityHubClient:
 
             candidates.sort(key=lambda item: item[0], reverse=True)
             scored: list[tuple[int, float, str]] = []
-            for mtime, cid, tr_path in candidates[:12]:
+            for mtime, cid, tr_path in candidates[:16]:
                 score = self._score_transcript_caller(tr_path, expected_tool, safe_params)
                 if score > 0:
                     scored.append((score, mtime, cid))
@@ -612,8 +675,9 @@ class AntigravityHubClient:
             if scored:
                 scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
                 winner_cid = scored[0][2]
-                title_info = self.get_conversation_title(winner_cid)
-                return (winner_cid, title_info.get("title") or "")
+                root_cid = self._resolve_root_conversation_id(winner_cid, brain_dir)
+                title_info = self.get_conversation_title(root_cid)
+                return (root_cid, title_info.get("title") or "")
 
             if attempt == 0:
                 time.sleep(0.035)
@@ -2554,6 +2618,7 @@ class NativeBridgeBroker:
         self._chrome = NativeMessagingPipe()
 
         self._client_slots = threading.BoundedSemaphore(MAX_CONCURRENT_CLIENTS)
+        self._action_pool = ThreadPoolExecutor(max_workers=16, thread_name_prefix="ag-act")
         self._pending_lock = threading.Lock()
         self._pending: dict[str, dict[str, Any]] = {}
         self._seq = 0
@@ -2584,7 +2649,7 @@ class NativeBridgeBroker:
         srv, sock_inode = create_ipc_listener(self._sock_path)
         self._sock_inode = sock_inode
         self._srv_sock = srv
-        self._logger.write(f"Native broker v3.6.0 listening on {self._sock_path}")
+        self._logger.write(f"Native broker v3.7.0 listening on {self._sock_path}")
 
         self._hub_client.warm_caches_async()
         threading.Thread(target=self._accept_loop, args=(srv,), daemon=True).start()
@@ -2735,7 +2800,13 @@ class NativeBridgeBroker:
                     write_lock,
                 )
                 return (True, False)
-            self._forward_client_action(conn, write_lock, msg, release_inflight)
+            self._action_pool.submit(
+                self._forward_client_action,
+                conn,
+                write_lock,
+                msg,
+                release_inflight,
+            )
         return (True, False)
 
     def _serve_client(self, conn: socket.socket) -> None:

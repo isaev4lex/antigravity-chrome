@@ -168,7 +168,7 @@ mcp_cfg = {
             "command": node_bin,
             "args": ["${PLUGIN_ROOT}/server/mcp-server.mjs"],
             "env": {
-                "AG_CHROME_BRIDGE_VERSION": "3.6.0",
+                "AG_CHROME_BRIDGE_VERSION": "3.7.0",
                 "NODE_OPTIONS": "",
             },
         }
@@ -282,13 +282,34 @@ for idx, browser_dir in enumerate(browser_roots):
         write_json_atomic(os.path.join(nm_dir, "com.local.chromebridge.json"), nm_manifest, 0o644)
 PY
 
-if [[ -n "${ANTIGRAVITY_CSRF_TOKEN:-}" && -n "${ANTIGRAVITY_LS_ADDRESS:-}" ]]; then
-  curl -sf --max-time 4 -H "Content-Type: application/json" \
-    -H "x-codeium-csrf-token: ${ANTIGRAVITY_CSRF_TOKEN}" \
-    -d '{"serverName": "chrome-bridge_local_chrome"}' \
-    "http://${ANTIGRAVITY_LS_ADDRESS}/exa.language_server_pb.LanguageServerService/RefreshMcpServers" >/dev/null 2>&1 || true
-fi
+"${PYTHON_BIN}" - <<'PY'
+import glob, json, os, urllib.request
+daemon_dir = os.path.expanduser("~/.gemini/antigravity/daemon")
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+for hf in sorted(glob.glob(os.path.join(daemon_dir, "hub_*.json")), key=os.path.getmtime, reverse=True)[:3]:
+    try:
+        with open(hf, "r", encoding="utf-8") as fh:
+            d = json.load(fh)
+        port = int(d.get("httpPort") or 0)
+        csrf = str(d.get("csrfToken") or "").strip()
+        if 1024 <= port <= 65535 and csrf:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/RefreshMcpServers",
+                data=b'{"serverName":"chrome-bridge_local_chrome"}',
+                headers={
+                    "Content-Type": "application/json",
+                    "Connect-Protocol-Version": "1",
+                    "x-antigravity-csrf-token": csrf,
+                    "x-codeium-csrf-token": csrf,
+                },
+                method="POST",
+            )
+            opener.open(req, timeout=2).read()
+            break
+    except Exception:
+        continue
+PY
 
-echo "Installed Antigravity for Chrome v3.6.0 at: ${PLUGIN_DIR}"
+echo "Installed Antigravity for Chrome v3.7.0 at: ${PLUGIN_DIR}"
 echo "Load unpacked extension in chrome://extensions from:"
 echo "  ${PLUGIN_DIR}/extension"
