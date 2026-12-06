@@ -592,7 +592,7 @@ class ServerSecurityTests(unittest.TestCase):
                     heic_b64 = base64.b64encode(fh.read()).decode("ascii")
             else:
                 heic_b64 = base64.b64encode(b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00heic").decode("ascii")
-                client._transcode_image_with_sips = lambda _raw, _ext, max_edge_px=0: fake_jpeg_bytes
+                client._transcode_image_with_sips = lambda *_args, **_kwargs: fake_jpeg_bytes
 
             prev = client.render_attachment_preview("sample_photo.HEIC", heic_b64)
             self.assertTrue(prev["dataUrl"].startswith("data:image/jpeg;base64,"))
@@ -869,6 +869,69 @@ class ServerSecurityTests(unittest.TestCase):
             for p in built:
                 self.assertTrue(os.path.isfile(p))
                 self.assertGreater(os.path.getsize(p), 32)
+
+    def test_live_ipc_listener_and_kernel_peer_credentials(self) -> None:
+        import shutil
+        import threading
+
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin)
+        assert node_bin is not None
+
+        sock_dir = None
+        if sys.platform == "win32":
+            endpoint = rf"\\.\pipe\ag-chrome-test-{os.getpid()}"
+        else:
+            base_tmp = "/tmp" if os.path.isdir("/tmp") else None
+            sock_dir = tempfile.mkdtemp(prefix="agipc-", dir=base_tmp)
+            endpoint = os.path.join(sock_dir, "b.sock")
+
+        kernel = nh.create_kernel_inspector()
+        listener, _inode = nh.create_ipc_listener(endpoint)
+        server_result: dict[str, object] = {}
+
+        def accept_once() -> None:
+            try:
+                conn, _ = listener.accept()
+                try:
+                    conn.settimeout(5.0)
+                    line = conn.recv(4096).decode("utf-8").strip()
+                    ok, reason, peer_pid, peer_uid = nh.extract_socket_peer_credentials(conn, kernel)
+                    conn.sendall(b'{"type":"auth_ok"}\n')
+                    server_result.update(ok=ok, reason=reason, pid=peer_pid, uid=peer_uid, line=line)
+                finally:
+                    conn.close()
+            except Exception as exc:
+                server_result["err"] = str(exc)
+
+        try:
+            t = threading.Thread(target=accept_once, daemon=True)
+            t.start()
+            js_client = (
+                "const net = require('node:net');"
+                f"const s = net.createConnection({json.dumps(endpoint)}, () => s.write('ping_ipc\\n'));"
+                "s.setEncoding('utf8');"
+                "s.on('data', (d) => { process.stdout.write(d); s.end(); });"
+            )
+            proc = subprocess.Popen(
+                [node_bin, "-e", js_client],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            out, err = proc.communicate(timeout=8)
+            t.join(timeout=5)
+            self.assertEqual(proc.returncode, 0, err)
+            self.assertIn("auth_ok", out)
+            self.assertNotIn("err", server_result, str(server_result))
+            self.assertTrue(server_result.get("ok"), str(server_result))
+            self.assertEqual(server_result.get("pid"), proc.pid)
+            self.assertEqual(server_result.get("uid"), nh.current_process_uid())
+            self.assertEqual(server_result.get("line"), "ping_ipc")
+        finally:
+            listener.close()
+            if sock_dir:
+                shutil.rmtree(sock_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

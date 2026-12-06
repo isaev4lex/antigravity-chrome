@@ -541,8 +541,9 @@ class Win32NamedPipeListener:
                 ctypes.byref(self._sd_ptr),
                 ctypes.byref(sd_size),
             )
+        self._pending_pipe: Any = self._create_pipe_instance()
 
-    def accept(self) -> tuple[Win32PipeConnection, str]:
+    def _create_pipe_instance(self) -> Any:
         sec = _SecurityAttributesWin()
         sec.nLength = ctypes.sizeof(sec)
         sec.lpSecurityDescriptor = self._sd_ptr.value
@@ -561,6 +562,15 @@ class Win32NamedPipeListener:
         )
         if not h_pipe or h_pipe == ctypes.c_void_p(-1).value:
             raise OSError(ctypes.get_last_error(), f"CreateNamedPipeW failed for {self._pipe_name}")
+        return h_pipe
+
+    def accept(self) -> tuple[Win32PipeConnection, str]:
+        if self._closed:
+            raise OSError("Listener closed")
+        h_pipe = self._pending_pipe
+        self._pending_pipe = None
+        if not h_pipe:
+            h_pipe = self._create_pipe_instance()
 
         ev = _k32.CreateEventW(None, True, False, None)
         if not ev:
@@ -589,6 +599,12 @@ class Win32NamedPipeListener:
                     _k32.CloseHandle(h_pipe)
                     raise OSError(err, f"ConnectNamedPipe failed ({err})")
 
+            if not self._closed:
+                try:
+                    self._pending_pipe = self._create_pipe_instance()
+                except OSError:
+                    pass
+
             client_pid = wintypes.ULONG(0)
             if not _k32.GetNamedPipeClientProcessId(h_pipe, ctypes.byref(client_pid)):
                 _k32.DisconnectNamedPipe(h_pipe)
@@ -601,6 +617,9 @@ class Win32NamedPipeListener:
 
     def close(self) -> None:
         self._closed = True
+        if self._pending_pipe:
+            _k32.CloseHandle(self._pending_pipe)
+            self._pending_pipe = None
         if self._sd_ptr.value:
             _k32.LocalFree(self._sd_ptr)
             self._sd_ptr = ctypes.c_void_p(0)

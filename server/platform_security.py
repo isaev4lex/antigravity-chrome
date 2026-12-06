@@ -429,24 +429,25 @@ class CrossPlatformFileLock:
     def acquire(self, retries: int = 15, delay_sec: float = 0.1) -> bool:
         fd = os.open(self._path, os.O_RDWR | os.O_CREAT, 0o600)
         try:
-            os.chmod(self._path, 0o600)
-        except OSError:
-            pass
-        if IS_WINDOWS:
-            os.write(fd, b"1")
-            os.lseek(fd, 0, os.SEEK_SET)
-
-        for _ in range(retries):
             try:
-                if IS_WINDOWS:
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                else:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                self._fd = fd
-                return True
+                os.chmod(self._path, 0o600)
             except OSError:
-                time.sleep(delay_sec)
+                pass
+
+            for _ in range(retries):
+                try:
+                    if IS_WINDOWS:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    else:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self._fd = fd
+                    return True
+                except OSError:
+                    time.sleep(delay_sec)
+        except Exception:
+            os.close(fd)
+            raise
 
         os.close(fd)
         return False
