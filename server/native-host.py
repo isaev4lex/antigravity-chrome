@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Antigravity Chrome Native Messaging Host, Kernel-Verified Unix RPC Broker,
-and Local Antigravity Conversation Bridge (v3.5.0).
+and Local Antigravity Conversation Bridge (v3.5.1).
 
 Security Architecture (OWASP Top 10 Hardened):
 - Zero TCP listeners: Binds only an atomic 0600 Unix domain socket under umask(0177).
@@ -14,9 +14,10 @@ Security Architecture (OWASP Top 10 Hardened):
   4. Parent & grandparent ancestry verified inside signed Antigravity.app via codesign (EQHXZ8M8AV).
   5. Constant-time 256-bit token auth (hmac.compare_digest) + post-auth birth-timestamp re-check.
 - Verified Antigravity Hub Client:
-  - Connects to local ConversationService / agentapi ONLY after verifying the daemon PID in
-    ~/.gemini/antigravity/daemon/hub_*.json belongs to the signed Antigravity language_server.
-  - Dynamically discovers real Antigravity models via the official `agy models` CLI.
+  - Connects to local ConversationService / LanguageServerService / agentapi ONLY after verifying
+    the daemon PID in ~/.gemini/antigravity/daemon/hub_*.json belongs to the signed Antigravity language_server.
+  - Dynamically discovers real Antigravity models, effort tiers, and quota buckets directly via local
+    LanguageServerService HTTP RPCs (never spawning standalone `agy` CLI subprocesses that touch macOS Keychain).
   - Queues follow-up Side Panel prompts atomically (0700/0600) for the PreInvocation hook so
     Antigravity Desktop renders genuine USER_INPUT turns.
 
@@ -184,7 +185,8 @@ MODEL_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{1,80}$")
 SAFE_EXT_RE = re.compile(r"^\.[a-z0-9]{1,16}$")
 MEDIA_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.[A-Za-z0-9]{1,16}$")
 ATTACHED_LINK_RE = re.compile(r"\[Attached:\s*([^\]]+)\]\(file://(/[^)\s]+)\)")
-ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+RPC_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.]+$")
+LOOPBACK_HTTP_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 PANEL_MSG_MARKER = "[CHROME_SIDE_PANEL_USER_MESSAGE]"
 
@@ -606,7 +608,7 @@ class AntigravityHubClient:
         self._hub_cache: tuple[float, int, int, int, dict[str, Any]] | None = None
 
     def warm_caches_async(self) -> None:
-        """Pre-warms live `agy models`, `/effort`, and `/usage` caches concurrently in background."""
+        """Pre-warms live LanguageServerService model, effort, and quota caches in background."""
         with self._models_lock:
             if self._catalog_refreshing:
                 return
@@ -616,14 +618,13 @@ class AntigravityHubClient:
     def _safe_warm_models(self) -> None:
         try:
             threads = [
-                threading.Thread(target=self.list_models, kwargs={"force_refresh": True}, daemon=True),
-                threading.Thread(target=self.get_effort_order, kwargs={"force_refresh": True}, daemon=True),
+                threading.Thread(target=self._refresh_ls_models_and_effort, daemon=True),
                 threading.Thread(target=self.get_quota_groups, kwargs={"force_refresh": True}, daemon=True),
             ]
             for t in threads:
                 t.start()
             for t in threads:
-                t.join(timeout=14.0)
+                t.join(timeout=8.0)
         except Exception:
             pass
         finally:
@@ -890,8 +891,26 @@ class AntigravityHubClient:
                 continue
         return ""
 
+    def _refresh_ls_models_and_effort(self) -> tuple[list[dict[str, str]], list[str]]:
+        hub = self._discover_verified_hub()
+        if hub is not None:
+            try:
+                avail = self._post_ls_rpc(hub, "GetAvailableModels", {})
+                cascade = self._post_ls_rpc(hub, "GetCascadeModelConfigData", {})
+                models, effort_order = self.parse_ls_model_catalog(avail, cascade)
+                now = time.time()
+                with self._models_lock:
+                    if models:
+                        self._models_cache = (now, models)
+                    if effort_order:
+                        self._effort_order_cache = (now, effort_order)
+            except Exception:
+                pass
+        with self._models_lock:
+            return (list(self._models_cache[1]), list(self._effort_order_cache[1]))
+
     def list_models(self, force_refresh: bool = False) -> list[dict[str, str]]:
-        """Fetches the exact real model catalog available in this user's Antigravity account via `agy models`."""
+        """Fetches the live model catalog from the verified local language_server without spawning CLI binaries."""
         now = time.time()
         should_bg_refresh = False
         cached_copy: list[dict[str, str]] | None = None
@@ -905,105 +924,91 @@ class AntigravityHubClient:
             if should_bg_refresh:
                 self.warm_caches_async()
             return cached_copy
+        models, _ = self._refresh_ls_models_and_effort()
+        return models
 
-        agy_bin = self._resolve_agy_binary()
-        if not agy_bin:
-            return list(cached_models) if cached_models else []
+    @classmethod
+    def parse_ls_model_catalog(
+        cls,
+        avail_payload: dict[str, Any],
+        cascade_payload: dict[str, Any],
+    ) -> tuple[list[dict[str, str]], list[str]]:
+        avail_root = avail_payload.get("response") if isinstance(avail_payload.get("response"), dict) else avail_payload
+        raw_models = avail_root.get("models") if isinstance(avail_root, dict) else {}
+        if not isinstance(raw_models, dict):
+            raw_models = {}
 
-        env = {
-            "HOME": self._home,
-            "PATH": "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin",
-        }
-        try:
-            proc = subprocess.run(
-                [agy_bin, "models"],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=12,
-            )
-            if proc.returncode != 0:
-                return list(cached_models) if cached_models else []
-            parsed = self.parse_agy_models_output(proc.stdout)
-            if parsed:
-                with self._models_lock:
-                    self._models_cache = (time.time(), parsed)
-                return list(parsed)
-        except Exception:
-            pass
-        return list(cached_models) if cached_models else []
+        by_placeholder: dict[str, tuple[str, dict[str, Any]]] = {}
+        for mid in sorted(raw_models.keys()):
+            info = raw_models.get(mid)
+            if not isinstance(info, dict):
+                continue
+            placeholder = str(info.get("model") or "").strip()
+            if not placeholder:
+                continue
+            existing = by_placeholder.get(placeholder)
+            if existing is None or ("tiered" in existing[0].lower() and "tiered" not in mid.lower()):
+                by_placeholder[placeholder] = (mid, info)
 
-    @staticmethod
-    def parse_agy_models_output(stdout: str) -> list[dict[str, str]]:
+        candidates: list[tuple[str, str, dict[str, Any]]] = []
+        cascade_cfgs = cascade_payload.get("clientModelConfigs") if isinstance(cascade_payload, dict) else None
+        if isinstance(cascade_cfgs, list) and cascade_cfgs:
+            for cfg in cascade_cfgs:
+                if not isinstance(cfg, dict):
+                    continue
+                alias = cfg.get("modelOrAlias") if isinstance(cfg.get("modelOrAlias"), dict) else {}
+                ph = str(alias.get("model") or "").strip()
+                matched = by_placeholder.get(ph)
+                if matched is None:
+                    continue
+                mid, info = matched
+                label = str(cfg.get("label") or info.get("displayName") or "").strip()
+                candidates.append((mid, label, info))
+        else:
+            for mid, info in raw_models.items():
+                if not isinstance(info, dict) or "tiered" in str(mid).lower():
+                    continue
+                label = str(info.get("displayName") or "").strip()
+                if label:
+                    candidates.append((str(mid), label, info))
+
         models: list[dict[str, str]] = []
         seen: set[str] = set()
-        for raw_line in stdout.splitlines():
-            clean = ANSI_RE.sub("", raw_line.split("\r")[-1]).strip()
-            if not clean:
-                continue
-            model_id = ""
-            label = ""
-            if "\t" in clean:
-                left, right = clean.split("\t", 1)
-                model_id, label = left.strip(), right.strip()
-            else:
-                m = re.match(r"^([a-zA-Z0-9][a-zA-Z0-9._-]{1,80})\s{2,}(.+)$", clean)
-                if m:
-                    model_id, label = m.group(1).strip(), m.group(2).strip()
+        effort_levels: dict[str, tuple[int, int]] = {}
+        for idx, (model_id, label, info) in enumerate(candidates):
             if not model_id or not label or not MODEL_ID_RE.match(model_id) or model_id in seen:
                 continue
-            # Exclude Orchestrator meta-router entries (not standalone selectable models in Side Panel)
             if "orchestrator" in model_id.lower():
                 continue
             seen.add(model_id)
             fam_match = re.match(r"^(.+?)\s*\(([^)]+)\)$", label)
             family = fam_match.group(1).strip() if fam_match else label
             variant = fam_match.group(2).strip() if fam_match else ""
-            models.append(
-                {
-                    "id": model_id,
-                    "label": label,
-                    "family": family,
-                    "variant": variant,
-                }
-            )
-        return models
+            models.append({"id": model_id, "label": label, "family": family, "variant": variant})
+            level = info.get("thinkingLevel")
+            if variant and isinstance(level, int) and not isinstance(level, bool):
+                vlow = variant.lower()
+                prev = effort_levels.get(vlow)
+                if prev is None or level < prev[0]:
+                    effort_levels[vlow] = (level, idx if prev is None else prev[1])
+
+        effort_order = [
+            vlow for vlow, _meta in sorted(effort_levels.items(), key=lambda item: (item[1][0], item[1][1]))
+        ]
+        return (models, effort_order)
 
     def get_effort_order(self, force_refresh: bool = False) -> list[str]:
-        """Fetches Antigravity's canonical lightest-to-heaviest effort tier order via `agy -p /effort --output-format json`."""
+        """Returns lightest-to-heaviest effort tier order derived from local LanguageServerService thinkingLevel."""
         now = time.time()
         with self._models_lock:
             cached_at, cached_order = self._effort_order_cache
             if not force_refresh and cached_order and (now - cached_at) < 300.0:
                 return list(cached_order)
-
-        agy_bin = self._resolve_agy_binary()
-        if not agy_bin:
-            return list(cached_order) if cached_order else []
-
-        env = {"HOME": self._home, "PATH": "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"}
-        try:
-            proc = subprocess.run(
-                [agy_bin, "-p", "/effort", "--output-format", "json"],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if proc.returncode == 0 and proc.stdout.strip():
-                payload = json.loads(proc.stdout.strip().splitlines()[-1])
-                avail = ((payload.get("command") or {}).get("data") or {}).get("available")
-                if isinstance(avail, list) and avail:
-                    order = [str(x).strip().lower() for x in avail if str(x).strip()]
-                    with self._models_lock:
-                        self._effort_order_cache = (time.time(), order)
-                    return list(order)
-        except Exception:
-            pass
-        return list(cached_order) if cached_order else []
+        _, effort_order = self._refresh_ls_models_and_effort()
+        return effort_order
 
     def get_quota_groups(self, force_refresh: bool = False) -> list[dict[str, Any]]:
-        """Fetches live 5-hour and weekly remaining quota percentages via `agy -p /usage --output-format json`."""
+        """Fetches live 5-hour and weekly remaining quota percentages via local RetrieveUserQuotaSummary RPC."""
         now = time.time()
         should_bg_refresh = False
         cached_copy: list[dict[str, Any]] | None = None
@@ -1018,33 +1023,26 @@ class AntigravityHubClient:
                 self.warm_caches_async()
             return cached_copy
 
-        agy_bin = self._resolve_agy_binary()
-        if not agy_bin:
+        hub = self._discover_verified_hub()
+        if hub is None:
             return list(cached_groups) if cached_groups else []
 
-        env = {"HOME": self._home, "PATH": "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"}
         try:
-            proc = subprocess.run(
-                [agy_bin, "-p", "/usage", "--output-format", "json"],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=12,
-            )
-            if proc.returncode == 0 and proc.stdout.strip():
-                payload = json.loads(proc.stdout.strip().splitlines()[-1])
-                parsed = self.parse_agy_usage_json(payload)
-                if parsed:
-                    with self._models_lock:
-                        self._quota_cache = (time.time(), parsed)
-                    return list(parsed)
+            payload = self._post_ls_rpc(hub, "RetrieveUserQuotaSummary", {})
+            parsed = self.parse_quota_summary(payload)
+            if parsed:
+                with self._models_lock:
+                    self._quota_cache = (time.time(), parsed)
+                return list(parsed)
         except Exception:
             pass
         return list(cached_groups) if cached_groups else []
 
     @staticmethod
-    def parse_agy_usage_json(payload: dict[str, Any]) -> list[dict[str, Any]]:
-        raw_groups = ((payload.get("command") or {}).get("data") or {}).get("groups")
+    def parse_quota_summary(payload: dict[str, Any]) -> list[dict[str, Any]]:
+        resp_groups = (payload.get("response") or {}).get("groups") if isinstance(payload, dict) else None
+        cmd_groups = ((payload.get("command") or {}).get("data") or {}).get("groups") if isinstance(payload, dict) else None
+        raw_groups = resp_groups if isinstance(resp_groups, list) else cmd_groups
         if not isinstance(raw_groups, list):
             return []
 
@@ -1052,7 +1050,7 @@ class AntigravityHubClient:
         for grp in raw_groups:
             if not isinstance(grp, dict):
                 continue
-            gname = str(grp.get("name") or "").strip()
+            gname = str(grp.get("displayName") or grp.get("name") or "").strip()
             gdesc = str(grp.get("description") or "").strip()
             buckets = grp.get("buckets") if isinstance(grp.get("buckets"), list) else []
 
@@ -1065,8 +1063,10 @@ class AntigravityHubClient:
                 if not isinstance(b, dict):
                     continue
                 win = str(b.get("window") or "").strip().lower()
-                frac = b.get("remaining_fraction")
-                if not isinstance(frac, (int, float)):
+                frac = b.get("remainingFraction")
+                if frac is None:
+                    frac = b.get("remaining_fraction")
+                if not isinstance(frac, (int, float)) or isinstance(frac, bool):
                     continue
                 pct = max(0, min(100, int(round(float(frac) * 100.0))))
                 bdesc = str(b.get("description") or "").strip()
@@ -1088,6 +1088,8 @@ class AntigravityHubClient:
                 }
             )
         return out
+
+    parse_agy_usage_json = parse_quota_summary
 
     @staticmethod
     def _match_quota_for_family(family: str, quota_groups: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -1148,7 +1150,6 @@ class AntigravityHubClient:
         out: list[dict[str, Any]] = []
         for fam in order:
             raw_variants = grouped[fam]
-            # Preserve `agy models`'s first listed entry as the family's default before sorting display order
             default_id = raw_variants[0]["id"]
             if rank_map and all(v["variant"].lower() in rank_map for v in raw_variants):
                 variants = sorted(raw_variants, key=lambda v: rank_map[v["variant"].lower()])
@@ -1164,20 +1165,6 @@ class AntigravityHubClient:
                 }
             )
         return out
-
-    def _resolve_agy_binary(self) -> str:
-        candidates = [
-            os.path.join(self._home, ".local", "bin", "agy"),
-            os.path.join(self._home, ".antigravity", "bin", "agy"),
-            os.path.join(self._ag_dir, "bin", "agy"),
-            "/opt/homebrew/bin/agy",
-            "/usr/local/bin/agy",
-            shutil.which("agy") or "",
-        ]
-        for path in candidates:
-            if path and os.path.isfile(path) and os.access(path, os.X_OK):
-                return path
-        return ""
 
     @staticmethod
     def _is_conversation_not_found(exc: urllib.error.HTTPError) -> bool:
@@ -2144,8 +2131,18 @@ class AntigravityHubClient:
         return None
 
     @staticmethod
-    def _post_conversation_rpc(hub: dict[str, Any], method: str, payload: dict[str, Any]) -> dict[str, Any]:
-        url = f"http://127.0.0.1:{hub['httpPort']}/product.v1.ConversationService/{method}"
+    def _post_loopback_connect_rpc(
+        hub: dict[str, Any],
+        service: str,
+        method: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        port = int(hub["httpPort"])
+        if not (1024 <= port <= 65535):
+            raise ValueError("Invalid local hub port")
+        if not RPC_SEGMENT_RE.match(service) or not RPC_SEGMENT_RE.match(method):
+            raise ValueError("Invalid Connect RPC service or method")
+        url = f"http://127.0.0.1:{port}/{service}/{method}"
         req = urllib.request.Request(
             url,
             data=json.dumps(payload).encode("utf-8"),
@@ -2156,8 +2153,21 @@ class AntigravityHubClient:
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=6) as resp:
+        with LOOPBACK_HTTP_OPENER.open(req, timeout=6) as resp:
             return json.loads(resp.read().decode("utf-8"))
+
+    @classmethod
+    def _post_conversation_rpc(cls, hub: dict[str, Any], method: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return cls._post_loopback_connect_rpc(hub, "product.v1.ConversationService", method, payload)
+
+    @classmethod
+    def _post_ls_rpc(cls, hub: dict[str, Any], method: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return cls._post_loopback_connect_rpc(
+            hub,
+            "exa.language_server_pb.LanguageServerService",
+            method,
+            payload,
+        )
 
     def _load_projects_map(self) -> dict[str, dict[str, str]]:
         out: dict[str, dict[str, str]] = {}
@@ -2677,7 +2687,7 @@ class NativeBridgeBroker:
         self._sock_inode = os.stat(self._sock_path).st_ino
         srv.listen(16)
         self._srv_sock = srv
-        self._logger.write(f"Native broker v3.5.0 listening on {self._sock_path}")
+        self._logger.write(f"Native broker v3.5.1 listening on {self._sock_path}")
 
         self._hub_client.warm_caches_async()
         threading.Thread(target=self._accept_loop, args=(srv,), daemon=True).start()

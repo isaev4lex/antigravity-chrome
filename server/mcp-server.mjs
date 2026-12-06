@@ -21,7 +21,7 @@ import os from "node:os";
 import path from "node:path";
 import url from "node:url";
 
-const SERVER_VERSION = "3.5.0";
+const SERVER_VERSION = "3.5.1";
 const RUNTIME_DIR = path.join(os.homedir(), ".gemini", "chrome-bridge");
 const SOCKET_PATH = path.join(RUNTIME_DIR, "bridge.sock");
 const SECRET_TOKEN_PATH = path.join(RUNTIME_DIR, "secret.token");

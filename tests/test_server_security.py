@@ -630,6 +630,180 @@ class ServerSecurityTests(unittest.TestCase):
             self.assertEqual(out2["conversationId"], upgraded_cid)
             self.assertEqual([m for m, _ in rpc_calls], ["GetConversation", "DeleteConversation", "CreateConversation"])
 
+    def test_zero_agy_ls_rpc_models_effort_and_quotas(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            client = nh.AntigravityHubClient(mock.MagicMock(), mock.MagicMock(), mock.MagicMock())
+            client._ag_dir = tmp
+            self.assertFalse(hasattr(client, "_resolve_agy_binary"))
+            client._discover_verified_hub = lambda: {"pid": 321, "httpPort": 51205, "csrfToken": "tok"}
+
+            def fake_ls_rpc(_hub: dict, method: str, _payload: dict) -> dict:
+                if method == "GetAvailableModels":
+                    return {
+                        "response": {
+                            "models": {
+                                "gemini-4-neon-high": {
+                                    "displayName": "Gemini 4 Neon (High)",
+                                    "model": "MODEL_PLACEHOLDER_M532",
+                                    "thinkingLevel": 3,
+                                },
+                                "gemini-4-neon-xhigh": {
+                                    "displayName": "Gemini 4 Neon (XHigh)",
+                                    "model": "MODEL_PLACEHOLDER_M535",
+                                    "thinkingLevel": 100,
+                                },
+                                "gemini-4-neon-medium": {
+                                    "displayName": "Gemini 4 Neon (Medium)",
+                                    "model": "MODEL_PLACEHOLDER_M533",
+                                    "thinkingLevel": 2,
+                                },
+                                "gemini-4-neon-low": {
+                                    "displayName": "Gemini 4 Neon (Low)",
+                                    "model": "MODEL_PLACEHOLDER_M534",
+                                    "thinkingLevel": 1,
+                                },
+                                "gemini-4-hydrogen-tiered-high": {
+                                    "displayName": "Gemini 4 Hydrogen (High)",
+                                    "model": "MODEL_PLACEHOLDER_M530",
+                                    "thinkingLevel": 3,
+                                },
+                                "orchestrator-neon": {
+                                    "displayName": "Orchestrator (Neon)",
+                                    "model": "MODEL_PLACEHOLDER_M537",
+                                    "thinkingLevel": 3,
+                                },
+                                "claude-opus-5-5-high": {
+                                    "displayName": "Claude Opus 5.5 (High)",
+                                    "model": "MODEL_PLACEHOLDER_M402",
+                                    "thinkingLevel": 3,
+                                },
+                            }
+                        }
+                    }
+                if method == "GetCascadeModelConfigData":
+                    return {
+                        "clientModelConfigs": [
+                            {"label": "Gemini 4 Neon (High)", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M532"}},
+                            {"label": "Gemini 4 Neon (XHigh)", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M535"}},
+                            {"label": "Gemini 4 Neon (Medium)", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M533"}},
+                            {"label": "Gemini 4 Neon (Low)", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M534"}},
+                            {"label": "Orchestrator (Neon)", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M537"}},
+                            {"label": "Claude Opus 5.5 (High)", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M402"}},
+                        ]
+                    }
+                if method == "RetrieveUserQuotaSummary":
+                    return {
+                        "response": {
+                            "groups": [
+                                {
+                                    "displayName": "Gemini Models",
+                                    "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon",
+                                    "buckets": [
+                                        {"window": "weekly", "remainingFraction": 0.942, "description": "6d left"},
+                                        {"window": "5h", "remainingFraction": 0.918, "description": "3h left"},
+                                    ],
+                                },
+                                {
+                                    "displayName": "Claude and GPT models",
+                                    "description": "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+                                    "buckets": [
+                                        {"window": "weekly", "remainingFraction": 0.502, "description": "2d left"},
+                                        {"window": "5h", "remainingFraction": 1},
+                                    ],
+                                },
+                            ]
+                        }
+                    }
+                raise AssertionError(f"Unexpected LS RPC: {method}")
+
+            client._post_ls_rpc = fake_ls_rpc
+            with mock.patch.object(
+                nh.subprocess,
+                "run",
+                side_effect=AssertionError("subprocess.run must never be called for models/effort/quotas"),
+            ):
+                boot = client.get_bootstrap(force_refresh_models=True)
+
+            self.assertTrue(boot["available"])
+            model_ids = [m["id"] for m in boot["models"]]
+            self.assertEqual(
+                model_ids,
+                [
+                    "gemini-4-neon-high",
+                    "gemini-4-neon-xhigh",
+                    "gemini-4-neon-medium",
+                    "gemini-4-neon-low",
+                    "claude-opus-5-5-high",
+                ],
+            )
+            self.assertEqual(client.get_effort_order(), ["low", "medium", "high", "xhigh"])
+            fams = {f["family"]: f for f in boot["modelFamilies"]}
+            self.assertEqual(fams["Gemini 4 Neon"]["defaultId"], "gemini-4-neon-high")
+            self.assertEqual(
+                [v["variant"] for v in fams["Gemini 4 Neon"]["variants"]],
+                ["Low", "Medium", "High", "XHigh"],
+            )
+            self.assertEqual(fams["Gemini 4 Neon"]["quota"]["fiveHourPct"], 92)
+            self.assertEqual(fams["Gemini 4 Neon"]["quota"]["weeklyPct"], 94)
+            self.assertEqual(fams["Claude Opus 5.5"]["quota"]["fiveHourPct"], 100)
+            self.assertEqual(fams["Claude Opus 5.5"]["quota"]["weeklyPct"], 50)
+
+            with self.assertRaises(ValueError):
+                nh.AntigravityHubClient._post_ls_rpc(
+                    {"httpPort": 80, "csrfToken": "tok"},
+                    "GetAvailableModels",
+                    {},
+                )
+            with self.assertRaises(ValueError):
+                nh.AntigravityHubClient._post_ls_rpc(
+                    {"httpPort": 51205, "csrfToken": "tok"},
+                    "GetAvailableModels/../../bad",
+                    {},
+                )
+            self.assertNotIn(
+                "ProxyHandler",
+                [type(h).__name__ for h in nh.LOOPBACK_HTTP_OPENER.handlers],
+            )
+            import http.server
+            import threading
+
+            class _TinyHandler(http.server.BaseHTTPRequestHandler):
+                def do_POST(self) -> None:
+                    n = int(self.headers.get("Content-Length") or 0)
+                    if n > 0:
+                        self.rfile.read(n)
+                    body = b'{"ok":true}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, *_args: object) -> None:
+                    pass
+
+            srv = http.server.HTTPServer(("127.0.0.1", 0), _TinyHandler)
+            try:
+                srv_thread = threading.Thread(target=srv.handle_request, daemon=True)
+                srv_thread.start()
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "HTTP_PROXY": "http://127.0.0.1:1",
+                        "http_proxy": "http://127.0.0.1:1",
+                        "ALL_PROXY": "http://127.0.0.1:1",
+                    },
+                ):
+                    res = nh.AntigravityHubClient._post_ls_rpc(
+                        {"httpPort": srv.server_address[1], "csrfToken": "tok"},
+                        "GetAvailableModels",
+                        {},
+                    )
+                self.assertEqual(res, {"ok": True})
+                srv_thread.join(timeout=1.0)
+            finally:
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

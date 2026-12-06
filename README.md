@@ -87,7 +87,7 @@ See [SECURITY.md](SECURITY.md) for the full threat model and vulnerability discl
 - **Single-Bubble Turn Coalescing & Live Action Trace:**
   - Multi-step browser turns coalesce intermediate tool invocations and progress notes into a single assistant card with an expandable `N actions` trace and one final response.
 - **Real Antigravity Model Catalog & Live 5h / 7d Quotas:**
-  - Dynamically fetches your account's live model catalog, canonical effort tiers, and remaining 5-hour (`5h`) and weekly (`7d`) quotas from Antigravity (`agy models`, `/usage`, `/effort`) with zero hardcoded model IDs.
+  - Dynamically fetches your account's live model catalog, canonical effort tiers, and remaining 5-hour (`5h`) and weekly (`7d`) quotas directly from the verified local `LanguageServerService` (`GetAvailableModels`, `GetCascadeModelConfigData`, `RetrieveUserQuotaSummary`) in ~3 ms with zero hardcoded model IDs and zero standalone CLI subprocesses touching macOS Keychain.
 - **Universal File & Photo Uploads (`+`, Drag & Drop, `⌘V` Paste, `.HEIC` / RAW Support):**
   - Attach screenshots, Apple `.HEIC` / `.HEIF` / `.AVIF` / `.JXL` / `.TIFF` / `.BMP` / Camera RAW photos (transcoded automatically via macOS `/usr/bin/sips` for instant composer thumbnails and model vision), PDFs, Office docs, audio, video, code, or extensionless dotfiles (`Dockerfile`, `Makefile`, `.gitignore`).
   - Only dangerous executable/installer binaries (`.exe`, `.dmg`, `.pkg`, `.app`, `.dylib`, etc.) are blocked.
@@ -168,10 +168,10 @@ To uninstall cleanly at any time:
 
 ## Proposed Upstream Antigravity RPCs (For First-Party Google Integration)
 
-Today, `product.v1.ConversationService` exposes `CreateConversation`, `ListConversations`, `GetConversation`, `UpdateConversation`, and `DeleteConversation`, while `agentapi send-message` + `PreInvocation` hooks deliver follow-up turns into an existing conversation. Adding two public Connect RPCs to `product.v1.ConversationService` would make first-party Chrome integration completely native:
+Today, `product.v1.ConversationService` exposes `CreateConversation`, `ListConversations`, `GetConversation`, `UpdateConversation`, and `DeleteConversation`, `exa.language_server_pb.LanguageServerService` serves live model/effort/quota catalogs, and `agentapi send-message` + `PreInvocation` hooks deliver follow-up turns into an existing conversation. Adding two public Connect RPCs to `product.v1.ConversationService` would make first-party Chrome integration completely self-contained on stable public contracts:
 
 1. `SendUserMessage(conversationId, prompt, media?, model?)` - appends a first-class visible `USER_INPUT` turn (including native media URIs) directly to an existing conversation timeline without requiring a `PreInvocation` hook.
-2. `ListModels()` - returns the user's entitled model catalog, effort tiers, and quota buckets over RPC without spawning the `agy` CLI.
+2. `ListModels()` - exposes the user's entitled model catalog, effort tiers, and quota buckets on `product.v1.ConversationService` alongside conversation lifecycle RPCs.
 
 ## License
 
