@@ -1,7 +1,7 @@
 {
   "name": "chrome-bridge",
   "displayName": "Chrome Bridge",
-  "version": "3.7.1",
+  "version": "3.7.2",
   "description": "OWASP-hardened MV3 Chrome extension, Side Panel, live cursor/HUD, and kernel-verified Native Messaging MCP server with 1:1 Conversation-to-Tab-Group isolation and zero TCP ports.",
   "logo": "assets/logo.svg",
   "author": {

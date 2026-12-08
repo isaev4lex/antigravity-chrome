@@ -598,6 +598,14 @@
       this._hudEnabled = true;
       this._dockEdge = "top";
       this._cloaked = false;
+      this._titleDecorated = false;
+      this._onVisibilityChange = () => {
+        if (!document.hidden && this._working) {
+          this._ensureMounted();
+          this._syncState();
+        }
+      };
+      document.addEventListener("visibilitychange", this._onVisibilityChange);
 
       this._installRootWatcher();
     }
@@ -673,6 +681,12 @@
       const plane = this._shadow.getElementById("ag-pointer-plane");
       if (plane) plane.classList.toggle("ag-cloaked", this._cloaked);
 
+      if (this._cloaked) {
+        this._syncTitleIndicator(false);
+      } else if (this._working) {
+        this._syncTitleIndicator(true);
+      }
+
       if (this._cloaked && !document.hidden) {
         await new Promise((resolve) => {
           let settled = false;
@@ -712,18 +726,37 @@
       }
     }
 
+    _syncTitleIndicator(active) {
+      const prefix = "◉ ";
+      const current = String(document.title || "");
+      if (active && !this._cloaked) {
+        if (current && !current.startsWith(prefix)) {
+          document.title = `${prefix}${current}`;
+          this._titleDecorated = true;
+        }
+      } else if (this._titleDecorated || current.startsWith(prefix)) {
+        const clean = current.replace(/^(?:◉\s+)+/, "");
+        if (clean !== current) {
+          document.title = clean;
+        }
+        this._titleDecorated = false;
+      }
+    }
+
     _syncState() {
       if (!this._host) return;
       if (!this._hudEnabled || !this._working) {
         this._frame.dataset.visible = "false";
         this._capsule.dataset.visible = "false";
         this._pointer?.hide();
+        this._syncTitleIndicator(false);
         return;
       }
 
       this._frame.dataset.mode = "working";
       this._frame.dataset.visible = "true";
       this._capsule.dataset.visible = "true";
+      this._syncTitleIndicator(true);
     }
 
     _ensureMounted() {
@@ -922,6 +955,8 @@
     destroy() {
       this._working = false;
       this._groupActive = false;
+      this._syncTitleIndicator(false);
+      document.removeEventListener("visibilitychange", this._onVisibilityChange);
       clearTimeout(this._targetRingTimer);
       this._pointer?.destroy();
       this._rootObserver?.disconnect();

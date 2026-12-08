@@ -144,6 +144,7 @@ export class BrowserActionController {
     this._onStateChange = onStateChange;
 
     this._openTabMutex = new AsyncKeyedMutex();
+    this._tabActionMutex = new AsyncKeyedMutex();
     /** @type {Map<string, Map<string, Promise<Record<string, any>>>>} */
     this._inflightOpens = new Map();
     this._abortGeneration = 0;
@@ -190,11 +191,13 @@ export class BrowserActionController {
     for (const tab of groupInfo.tabs) {
       if (tab.tabId == null) continue;
       this._clearHudTimer(tab.tabId);
+      this._tabGroups.markTabWorking?.(tab.tabId, false)?.catch?.(() => {});
       chrome.tabs
         .sendMessage(tab.tabId, { type: MSG.HUD_SET_IDLE, groupActive: true }, { frameId: 0 })
         .catch(() => {});
     }
 
+    await this._tabGroups.clearConversationWorking?.("")?.catch?.(() => {});
     const detached = await this._debugger.detachAll();
     this._journal.record({
       action: "stop",
@@ -228,10 +231,20 @@ export class BrowserActionController {
     let targetHost = "";
 
     try {
-      const result = await this._route(action, params, caller, checkCancelled, (tab) => {
-        targetTabId = tab?.id ?? targetTabId;
-        targetHost = UrlAccessPolicy.extractHost(tab?.url || params?.url || "");
-      });
+      const runAction = () =>
+        this._route(action, params, caller, checkCancelled, (tab) => {
+          targetTabId = tab?.id ?? targetTabId;
+          targetHost = UrlAccessPolicy.extractHost(tab?.url || params?.url || "");
+        });
+      const shouldSerializeOnTab =
+        typeof params?.tabId === "number" &&
+        Number.isInteger(params.tabId) &&
+        params.tabId > 0 &&
+        action !== "open_tab" &&
+        action !== "open_tabs";
+      const result = shouldSerializeOnTab
+        ? await this._tabActionMutex.runExclusive(params.tabId, runAction)
+        : await runAction();
 
       const elapsed = performance.now() - startedAt;
       if (action !== "status" && action !== "list_tabs") {
@@ -361,13 +374,17 @@ export class BrowserActionController {
         return await this._actionScroll(params, caller, reportContext);
       case "handle_dialog": {
         const tab = await this._requireGroupedTab(params.tabId, caller, reportContext);
-        return await this._debugger.handleDialog(tab.id, {
+        await this._setHudActive(tab.id, "Handling dialog");
+        const res = await this._debugger.handleDialog(tab.id, {
           accept: params.accept !== false,
           promptText: params.promptText,
         });
+        this._scheduleHudIdle(tab.id);
+        return res;
       }
       case "read_console": {
         const tab = await this._requireAccessibleTab(params.tabId, caller, reportContext);
+        await this._setHudActive(tab.id, "Reading console");
         await this._debugger.ensureAttached(tab.id);
         this._debugger.scheduleIdleDetach(tab.id);
         const messages = this._debugger.readConsole(tab.id, {
@@ -375,6 +392,7 @@ export class BrowserActionController {
           clear: Boolean(params.clear),
           limit: params.limit,
         });
+        this._scheduleHudIdle(tab.id);
         return { tabId: tab.id, count: messages.length, messages };
       }
       case "eval":
@@ -383,12 +401,16 @@ export class BrowserActionController {
         return await this._actionScreenshot(params, caller, reportContext);
       case "cdp": {
         const tab = await this._requireAccessibleTab(params.tabId, caller, reportContext);
-        const res = await this._debugger.send(
-          tab.id,
-          String(params.method || ""),
-          params.params || {},
-          { checkGuard: true }
-        );
+        const method = String(params.method || "");
+        const cdpArgs = params.params || {};
+        let cdpHudLabel = `Running ${method}`;
+        if (method === "Emulation.setDeviceMetricsOverride" && cdpArgs.width && cdpArgs.height) {
+          cdpHudLabel = `Viewport ${cdpArgs.width}x${cdpArgs.height}${cdpArgs.mobile ? " (Mobile)" : ""}`;
+        } else if (method === "Emulation.clearDeviceMetricsOverride") {
+          cdpHudLabel = "Restoring desktop viewport";
+        }
+        await this._setHudActive(tab.id, cdpHudLabel);
+        const res = await this._debugger.send(tab.id, method, cdpArgs, { checkGuard: true });
         this._scheduleHudIdle(tab.id);
         return res;
       }
@@ -554,19 +576,47 @@ export class BrowserActionController {
       let targetWinId =
         existingGid != null ? this._tabGroups.getBinding(existingGid)?.windowId ?? null : null;
       if (targetWinId == null) {
-        const [curWinTab] = await chrome.tabs
-          .query({ active: true, lastFocusedWindow: true })
-          .catch(() => []);
-        targetWinId = curWinTab?.windowId ?? null;
+        const allWins = await chrome.windows.getAll().catch(() => []);
+        const visibleNormal = allWins.find(
+          (w) =>
+            w?.id != null &&
+            w.state !== "minimized" &&
+            (!w.type || w.type === "normal")
+        );
+        if (visibleNormal?.id != null) {
+          targetWinId = visibleNormal.id;
+        } else {
+          const [curWinTab] = await chrome.tabs
+            .query({ active: true, lastFocusedWindow: true })
+            .catch(() => []);
+          targetWinId = curWinTab?.windowId ?? null;
+        }
       }
 
+      let showOnIdleBlankNewTab = false;
       if (targetWinId != null) {
-        await this._enforcer?.snapshotUserActiveTab?.(targetWinId);
+        const targetWin = await chrome.windows.get(targetWinId).catch(() => null);
+        if (targetWin && targetWin.focused === false) {
+          const [winActiveTab] = await chrome.tabs
+            .query({ active: true, windowId: targetWinId })
+            .catch(() => []);
+          if (
+            winActiveTab &&
+            BrowserActionController._isBlankNewTabUrl(
+              winActiveTab.url || winActiveTab.pendingUrl || ""
+            )
+          ) {
+            showOnIdleBlankNewTab = true;
+          }
+        }
+        if (!showOnIdleBlankNewTab) {
+          await this._enforcer?.snapshotUserActiveTab?.(targetWinId);
+        }
       }
 
       const created = await chrome.tabs.create({
         url: safeUrl,
-        active: false,
+        active: showOnIdleBlankNewTab,
         ...(targetWinId != null ? { windowId: targetWinId } : {}),
       });
 
@@ -576,7 +626,7 @@ export class BrowserActionController {
           conversationId: convId,
           title: caller.conversationTitle,
         });
-        if (targetWinId != null) {
+        if (targetWinId != null && !showOnIdleBlankNewTab) {
           await this._enforcer?.restoreSnapshottedActiveTab?.(targetWinId, created.id);
         }
       }
@@ -752,14 +802,19 @@ export class BrowserActionController {
       frames.push({
         frameId: item.frameId,
         url: item.result.url,
-        title: item.result.title,
+        title: String(item.result.title || "").replace(/^(?:◉\s+)+/, ""),
         text: sliced,
         truncated: sliced.length < raw.length,
       });
     }
 
     this._scheduleHudIdle(tab.id);
-    return { tabId: tab.id, url: tab.url || "", title: tab.title || "", frames };
+    return {
+      tabId: tab.id,
+      url: tab.url || "",
+      title: String(tab.title || "").replace(/^(?:◉\s+)+/, ""),
+      frames,
+    };
   }
 
   async _actionWaitFor(params, caller, reportContext) {
@@ -1235,6 +1290,7 @@ export class BrowserActionController {
 
   async _actionScreenshot(params, caller, reportContext) {
     const tab = await this._requireAccessibleTab(params.tabId, caller, reportContext);
+    await this._tabGroups.markTabWorking?.(tab.id, true)?.catch?.(() => {});
     await this._injector.ensureReady(tab.id);
 
     await chrome.tabs
@@ -1302,6 +1358,7 @@ export class BrowserActionController {
         .catch(() => {});
     }
 
+    await this._setHudActive(tab.id, "Captured screenshot");
     this._scheduleHudIdle(tab.id);
     return {
       mimeType: format === "png" ? "image/png" : "image/jpeg",
@@ -1314,6 +1371,7 @@ export class BrowserActionController {
       const tab = await this._requireGroupedTab(params.tabId, caller, reportContext);
       this._clearHudTimer(tab.id);
       await this._debugger.detach(tab.id);
+      await this._tabGroups.markTabWorking?.(tab.id, false)?.catch?.(() => {});
       chrome.tabs
         .sendMessage(tab.id, { type: MSG.HUD_SET_IDLE, groupActive: true }, { frameId: 0 })
         .catch(() => {});
@@ -1334,11 +1392,13 @@ export class BrowserActionController {
       if (t.tabId == null) continue;
       this._clearHudTimer(t.tabId);
       await this._debugger.detach(t.tabId);
+      await this._tabGroups.markTabWorking?.(t.tabId, false)?.catch?.(() => {});
       detached.push(t.tabId);
       chrome.tabs
         .sendMessage(t.tabId, { type: MSG.HUD_SET_IDLE, groupActive: true }, { frameId: 0 })
         .catch(() => {});
     }
+    await this._tabGroups.clearConversationWorking?.(caller.conversationId)?.catch?.(() => {});
     return { detached };
   }
 
@@ -1656,6 +1716,7 @@ export class BrowserActionController {
   async _setHudActive(tabId, stepLabel) {
     this._lastActiveTabId = tabId;
     this._clearHudTimer(tabId);
+    await this._tabGroups.markTabWorking?.(tabId, true)?.catch?.(() => {});
 
     const ready = await this._injector.ensureReady(tabId);
     if (!ready) return;
@@ -1676,6 +1737,7 @@ export class BrowserActionController {
   async _flyHudPointer(tabId, target, stepLabel, clickIndicator = 0) {
     this._lastActiveTabId = tabId;
     this._clearHudTimer(tabId);
+    await this._tabGroups.markTabWorking?.(tabId, true)?.catch?.(() => {});
 
     const ready = await this._injector.ensureReady(tabId);
     if (!ready) return;
@@ -1704,6 +1766,7 @@ export class BrowserActionController {
     this._clearHudTimer(tabId);
     const timer = setTimeout(async () => {
       this._hudDecayTimers.delete(tabId);
+      await this._tabGroups.markTabWorking?.(tabId, false)?.catch?.(() => {});
       const grouped = await this._tabGroups.isTabInAnyGroup(tabId);
       chrome.tabs
         .sendMessage(
@@ -2078,7 +2141,7 @@ export class BrowserActionController {
       active: Boolean(tab.active),
       pinned: Boolean(tab.pinned),
       status: tab.status || "",
-      title: tab.title || "",
+      title: String(tab.title || "").replace(/^(?:◉\s+)+/, ""),
       url: tab.url || "",
     };
   }

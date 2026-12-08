@@ -874,6 +874,87 @@ async function runTests() {
     assert.ok(sceneCalls.some((c) => c.tabId === fleetRes.tabs[2].tabId && c.type === "AG_SCENE_PRESS_KEY"));
     assert.ok(sceneCalls.some((c) => c.tabId === fleetRes.tabs[3].tabId && c.type === "AG_SCENE_SCROLL"));
 
+    // Collapsed group auto-expansion + live `◉ ` group beacon + per-tab FIFO serialization ([cdp, eval, screenshot] must NOT race or cloak HUD mid-eval!)
+    mockGroups.get(100).collapsed = true;
+    const tab20Timeline = [];
+    const origSendDbg = fakeDebuggerPool.send;
+    fakeDebuggerPool.send = async (tid, method, params) => {
+      if (tid === 20) {
+        tab20Timeline.push(`dbg_start:${method}`);
+        await new Promise((r) => setTimeout(r, 25));
+        tab20Timeline.push(`dbg_end:${method}`);
+        if (method === "Page.captureScreenshot") {
+          return { data: "iVBORw0KGgo=" };
+        }
+        if (method === "Runtime.evaluate") {
+          return { result: { value: { vw: 390 } } };
+        }
+      }
+      return origSendDbg(tid, method, params);
+    };
+    sceneCalls.length = 0;
+    await Promise.all([
+      controller.execute(
+        "cdp",
+        {
+          tabId: 20,
+          method: "Emulation.setDeviceMetricsOverride",
+          params: { width: 390, height: 844, deviceScaleFactor: 2, mobile: true },
+        },
+        { conversationId: CONV_A, conversationTitle: "Chat A" }
+      ),
+      controller.execute(
+        "eval",
+        { tabId: 20, expression: "({ vw: innerWidth })" },
+        { conversationId: CONV_A, conversationTitle: "Chat A" }
+      ),
+      controller.execute(
+        "screenshot",
+        { tabId: 20, format: "png" },
+        { conversationId: CONV_A, conversationTitle: "Chat A" }
+      ),
+    ]);
+    fakeDebuggerPool.send = origSendDbg;
+
+    assert.equal(mockGroups.get(100).collapsed, false, "Active work must auto-expand collapsed blue Tab Group");
+    assert.equal(
+      mockGroups.get(100).title,
+      "◉ Chat A",
+      "Active Tab Group chip must show live ◉ indicator while working"
+    );
+    assert.deepEqual(
+      tab20Timeline,
+      [
+        "dbg_start:Emulation.setDeviceMetricsOverride",
+        "dbg_end:Emulation.setDeviceMetricsOverride",
+        "dbg_start:Runtime.evaluate",
+        "dbg_end:Runtime.evaluate",
+        "dbg_start:Page.captureScreenshot",
+        "dbg_end:Page.captureScreenshot",
+      ],
+      "Same-tab [cdp, eval, screenshot] batch must execute strictly FIFO without racing"
+    );
+    assert.ok(
+      sceneCalls.some(
+        (c) =>
+          c.tabId === 20 &&
+          c.type === "AG_HUD_SET_ACTIVE"
+      ),
+      "HUD must activate visibly on cdp/eval/screenshot"
+    );
+    await controller.execute("detach", { tabId: 20 }, { conversationId: CONV_A });
+    assert.equal(
+      mockGroups.get(100).title,
+      "◉ Chat A",
+      "Group chip stays lit while sibling tabs in the same group still hold active HUD decay"
+    );
+    await controller.execute("detach", {}, { conversationId: CONV_A });
+    assert.equal(
+      mockGroups.get(100).title,
+      "Chat A",
+      "Conversation-wide detach must restore clean Tab Group chip title immediately"
+    );
+
     const hudSrc = fs.readFileSync(path.join(REPO_ROOT, "extension/content/hud.js"), "utf8");
     assert.equal(/mousemove/i.test(hudSrc), false);
     assert.ok(hudSrc.includes('matches(":hover")'));

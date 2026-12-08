@@ -15,6 +15,7 @@ export class NativeMessagingTransport {
   constructor(requestHandler, hooks = {}) {
     this._requestHandler = requestHandler;
     this._onDisconnect = hooks.onDisconnect || null;
+    this._onBrokerHello = hooks.onBrokerHello || null;
     /** @type {chrome.runtime.Port | null} */
     this._port = null;
     this._connected = false;
@@ -193,6 +194,15 @@ export class NativeMessagingTransport {
   async _onMessage(rawMsg) {
     if (!rawMsg || typeof rawMsg !== "object") return;
 
+    if (rawMsg.type === "broker_hello" && typeof rawMsg.version === "string") {
+      if (this._onBrokerHello) {
+        try {
+          this._onBrokerHello(rawMsg.version);
+        } catch {}
+      }
+      return;
+    }
+
     if (rawMsg.type === "ping") {
       this.send({ type: "pong", ts: Date.now() });
       return;
@@ -214,6 +224,7 @@ export class NativeMessagingTransport {
     if (!id || !action) return;
 
     this._inflightActionCount += 1;
+    this._syncToolbarIndicator();
     try {
       const params = PayloadSanitizer.sanitize(rawMsg.params || {});
       const sourceConversationId =
@@ -237,13 +248,22 @@ export class NativeMessagingTransport {
       });
     } finally {
       this._inflightActionCount = Math.max(0, this._inflightActionCount - 1);
+      this._syncToolbarIndicator();
     }
   }
 
   _syncToolbarIndicator() {
     if (this._connected) {
-      chrome.action.setBadgeText({ text: "" }).catch(() => {});
-      chrome.action.setTitle({ title: "Antigravity (⌘E)" }).catch(() => {});
+      if (this._inflightActionCount > 0) {
+        chrome.action.setBadgeBackgroundColor({ color: "#1A73E8" }).catch(() => {});
+        chrome.action.setBadgeText({ text: "LIVE" }).catch(() => {});
+        chrome.action
+          .setTitle({ title: "Antigravity - Running in Chrome (⌘E)" })
+          .catch(() => {});
+      } else {
+        chrome.action.setBadgeText({ text: "" }).catch(() => {});
+        chrome.action.setTitle({ title: "Antigravity (⌘E)" }).catch(() => {});
+      }
     } else {
       chrome.action.setBadgeBackgroundColor({ color: "#D97706" }).catch(() => {});
       chrome.action.setBadgeText({ text: "!" }).catch(() => {});

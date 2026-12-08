@@ -88,12 +88,27 @@ class ExtensionApplication {
         onDisconnect: () => {
           this.actions.stopAll("Native host disconnected").catch(() => {});
         },
+        onBrokerHello: (brokerVersion) => {
+          this._maybeAutoReloadForUpgradedBroker(brokerVersion).catch(() => {});
+        },
       }
     );
 
     this.journal.subscribe(() => this.panelHub.scheduleBroadcast());
     this.settings.subscribe(() => this.panelHub.scheduleBroadcast());
     this.transport.onStateChange(() => this.panelHub.scheduleBroadcast());
+  }
+
+  async _maybeAutoReloadForUpgradedBroker(brokerVersion) {
+    if (!brokerVersion || brokerVersion === EXTENSION_VERSION) return;
+    if (this.actions.activeCount > 0 || this.panelHub.hasVisiblePanel()) return;
+    const key = "ag_auto_reloaded_broker_ver";
+    const stored = await chrome.storage.local.get({ [key]: "" }).catch(() => ({}));
+    if (stored?.[key] === brokerVersion) return;
+    await chrome.storage.local.set({ [key]: brokerVersion }).catch(() => {});
+    if (this.actions.activeCount === 0 && !this.panelHub.hasVisiblePanel()) {
+      chrome.runtime.reload();
+    }
   }
 
   boot() {

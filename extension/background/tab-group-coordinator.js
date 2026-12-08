@@ -14,6 +14,7 @@ import { MSG, TAB_GROUP_DEFAULTS } from "./constants.js";
 import { SecurityViolationError } from "./security-policy.js";
 
 const BINDINGS_STORAGE_KEY = "ag_group_bindings_v3";
+const WORKING_GROUP_PREFIX = "◉ ";
 
 /**
  * Keyed async mutex preventing duplicate group creation or double script injection
@@ -166,6 +167,8 @@ export class TabGroupCoordinator {
     this._adoptingTabIds = new Set();
     /** @type {Set<number>} Tabs that have entered an Antigravity group (only these get teardown on exit) */
     this._knownMemberTabIds = new Set();
+    /** @type {Map<number, Set<number>>} groupId -> currently active working tabIds */
+    this._workingTabsByGroup = new Map();
 
     this._ready = false;
     /** @type {Promise<number[]> | null} */
@@ -174,6 +177,7 @@ export class TabGroupCoordinator {
 
     chrome.tabGroups.onRemoved.addListener((group) => {
       const removed = this._groupsById.get(group.id);
+      this._workingTabsByGroup.delete(group.id);
       if (removed) {
         this._groupsById.delete(group.id);
         if (removed.conversationId && this._groupByConversation.get(removed.conversationId) === group.id) {
@@ -223,6 +227,7 @@ export class TabGroupCoordinator {
     chrome.tabs.onRemoved.addListener((tabId) => {
       this._knownMemberTabIds.delete(tabId);
       this._adoptingTabIds.delete(tabId);
+      this.markTabWorking(tabId, false).catch(() => {});
     });
 
     // Enforce Side Panel visibility on every tab activation (safety net after SW wake)
@@ -239,19 +244,31 @@ export class TabGroupCoordinator {
     this.reconcileAllTabs().catch(() => {});
   }
 
+  static stripWorkingPrefix(raw) {
+    return String(raw || "").replace(/^(?:◉\s+)+/, "").trim();
+  }
+
   /**
    * Formats a conversation title cleanly for Chrome's Tab Group chip.
    * @param {string} raw
    * @returns {string}
    */
   static formatGroupTitle(raw) {
-    const collapsed = String(raw || "")
+    const collapsed = TabGroupCoordinator.stripWorkingPrefix(raw)
       .replace(/[\r\n\t]+/g, " ")
       .replace(/\s+/g, " ")
       .trim();
     if (!collapsed) return TAB_GROUP_DEFAULTS.FALLBACK_TITLE;
     if (collapsed.length <= TAB_GROUP_DEFAULTS.MAX_TITLE_LENGTH) return collapsed;
     return collapsed.slice(0, TAB_GROUP_DEFAULTS.MAX_TITLE_LENGTH - 3).trimEnd() + "...";
+  }
+
+  static formatWorkingGroupTitle(cleanTitle) {
+    const base = TabGroupCoordinator.formatGroupTitle(cleanTitle);
+    const maxBase = Math.max(8, TAB_GROUP_DEFAULTS.MAX_TITLE_LENGTH - WORKING_GROUP_PREFIX.length);
+    const clipped =
+      base.length <= maxBase ? base : base.slice(0, maxBase - 3).trimEnd() + "...";
+    return `${WORKING_GROUP_PREFIX}${clipped}`;
   }
 
   /**
@@ -450,7 +467,10 @@ export class TabGroupCoordinator {
         groupId: live.id,
         windowId: live.windowId,
         conversationId: item.conversationId || "",
-        title: live.title || item.title || TAB_GROUP_DEFAULTS.INITIAL_TITLE,
+        title:
+          TabGroupCoordinator.stripWorkingPrefix(live.title) ||
+          TabGroupCoordinator.stripWorkingPrefix(item.title) ||
+          TAB_GROUP_DEFAULTS.INITIAL_TITLE,
         model: item.model || "",
         createdAt: item.createdAt || Date.now(),
       };
@@ -485,7 +505,7 @@ export class TabGroupCoordinator {
         (g) =>
           !this._groupsById.has(g.id) &&
           g.color === TAB_GROUP_DEFAULTS.COLOR &&
-          g.title === item.title
+          TabGroupCoordinator.stripWorkingPrefix(g.title) === TabGroupCoordinator.stripWorkingPrefix(item.title)
       );
       if (candidates.length !== 1) continue;
       const live = candidates[0];
@@ -494,7 +514,10 @@ export class TabGroupCoordinator {
         groupId: live.id,
         windowId: live.windowId,
         conversationId: item.conversationId,
-        title: live.title || item.title || TAB_GROUP_DEFAULTS.INITIAL_TITLE,
+        title:
+          TabGroupCoordinator.stripWorkingPrefix(live.title) ||
+          TabGroupCoordinator.stripWorkingPrefix(item.title) ||
+          TAB_GROUP_DEFAULTS.INITIAL_TITLE,
         model: item.model || "",
         createdAt: item.createdAt || Date.now(),
       };
@@ -646,7 +669,10 @@ export class TabGroupCoordinator {
     const gid = tab.groupId;
     let binding = this._groupsById.get(gid) || null;
     const liveGroup = await chrome.tabGroups.get(gid).catch(() => null);
-    const groupTitle = liveGroup?.title || binding?.title || TAB_GROUP_DEFAULTS.INITIAL_TITLE;
+    const groupTitle =
+      TabGroupCoordinator.stripWorkingPrefix(liveGroup?.title) ||
+      TabGroupCoordinator.stripWorkingPrefix(binding?.title) ||
+      TAB_GROUP_DEFAULTS.INITIAL_TITLE;
 
     if (
       (!binding || !binding.conversationId) &&
@@ -789,6 +815,11 @@ export class TabGroupCoordinator {
     const clean = TabGroupCoordinator.formatGroupTitle(rawTitle);
     if (!clean) return;
 
+    const isWorking = (this._workingTabsByGroup.get(groupId)?.size || 0) > 0;
+    const desiredChipTitle = isWorking
+      ? TabGroupCoordinator.formatWorkingGroupTitle(clean)
+      : clean;
+
     let liveTitle = "";
     try {
       const g = await chrome.tabGroups.get(groupId);
@@ -797,17 +828,104 @@ export class TabGroupCoordinator {
       return;
     }
 
-    if (binding.title === clean && liveTitle === clean) return;
+    const titleChanged = binding.title !== clean;
+    binding.title = clean;
+    if (!titleChanged && liveTitle === desiredChipTitle) return;
 
     try {
       await chrome.tabGroups.update(groupId, {
-        title: clean,
+        title: desiredChipTitle,
         color: TAB_GROUP_DEFAULTS.COLOR,
       });
-      binding.title = clean;
-      await this._persistBindings();
+      if (titleChanged) {
+        await this._persistBindings();
+      }
       this._onChange();
     } catch {}
+  }
+
+  /**
+   * Expands the conversation's blue Tab Group (`collapsed: false`) and toggles a live
+   * `◉ <Title>` chip indicator while agent actions are executing on `tabId` so work in
+   * Chrome is always immediately visible on the tab strip.
+   * @param {number} tabId
+   * @param {boolean} isWorking
+   */
+  async markTabWorking(tabId, isWorking) {
+    if (typeof tabId !== "number" || tabId <= 0) return;
+    await this._ensureReady();
+
+    let targetGroupId = null;
+    if (isWorking) {
+      const b = await this.getBindingForTab(tabId);
+      if (!b) return;
+      targetGroupId = b.groupId;
+      let activeSet = this._workingTabsByGroup.get(targetGroupId);
+      if (!activeSet) {
+        activeSet = new Set();
+        this._workingTabsByGroup.set(targetGroupId, activeSet);
+      }
+      activeSet.add(tabId);
+    } else {
+      for (const [gid, set] of this._workingTabsByGroup.entries()) {
+        if (set.delete(tabId)) {
+          targetGroupId = gid;
+          if (set.size === 0) {
+            this._workingTabsByGroup.delete(gid);
+          }
+        }
+      }
+      if (targetGroupId == null) {
+        const b = await this.getBindingForTab(tabId);
+        if (b) targetGroupId = b.groupId;
+      }
+    }
+
+    if (targetGroupId == null) return;
+    const binding = this._groupsById.get(targetGroupId);
+    if (!binding) return;
+
+    const groupStillWorking = (this._workingTabsByGroup.get(targetGroupId)?.size || 0) > 0;
+    const desiredChipTitle = groupStillWorking
+      ? TabGroupCoordinator.formatWorkingGroupTitle(binding.title)
+      : TabGroupCoordinator.formatGroupTitle(binding.title);
+
+    try {
+      const liveGroup = await chrome.tabGroups.get(targetGroupId);
+      const patch = {};
+      if (isWorking && liveGroup?.collapsed) {
+        patch.collapsed = false;
+      }
+      if (liveGroup?.title !== desiredChipTitle) {
+        patch.title = desiredChipTitle;
+        patch.color = TAB_GROUP_DEFAULTS.COLOR;
+      }
+      if (Object.keys(patch).length > 0) {
+        await chrome.tabGroups.update(targetGroupId, patch);
+      }
+    } catch {}
+  }
+
+  async clearConversationWorking(conversationId = "") {
+    await this._ensureReady();
+    const targetGids = conversationId
+      ? [this._groupByConversation.get(conversationId)].filter((g) => g != null)
+      : [...this._workingTabsByGroup.keys()];
+    for (const gid of targetGids) {
+      this._workingTabsByGroup.delete(gid);
+      const binding = this._groupsById.get(gid);
+      if (!binding) continue;
+      const clean = TabGroupCoordinator.formatGroupTitle(binding.title);
+      try {
+        const live = await chrome.tabGroups.get(gid);
+        if (live && live.title !== clean) {
+          await chrome.tabGroups.update(gid, {
+            title: clean,
+            color: TAB_GROUP_DEFAULTS.COLOR,
+          });
+        }
+      } catch {}
+    }
   }
 
   /**
@@ -890,6 +1008,10 @@ export class TabGroupCoordinator {
             });
             this._knownMemberTabIds.add(tab.id);
             this._notifyTabMembership(tab.id, true, tab.windowId);
+            const liveExisting = await chrome.tabGroups.get(groupId).catch(() => null);
+            if (liveExisting?.collapsed) {
+              await chrome.tabGroups.update(groupId, { collapsed: false }).catch(() => {});
+            }
             if (title) {
               await this.updateGroupTitle(groupId, title);
             }
@@ -1078,7 +1200,7 @@ export class TabGroupCoordinator {
       groupDescriptors.push({
         groupId: liveGroup.id,
         windowId: liveGroup.windowId,
-        title: liveGroup.title || binding.title,
+        title: TabGroupCoordinator.stripWorkingPrefix(liveGroup.title) || binding.title,
         color: liveGroup.color,
         collapsed: liveGroup.collapsed,
         conversationId: binding.conversationId,
@@ -1096,7 +1218,7 @@ export class TabGroupCoordinator {
           active: Boolean(t.active),
           pinned: Boolean(t.pinned),
           status: t.status || "",
-          title: t.title || "Untitled",
+          title: TabGroupCoordinator.stripWorkingPrefix(t.title) || "Untitled",
           url: t.url || "",
           favIconUrl: t.favIconUrl && /^https?:\/\//i.test(t.favIconUrl) ? t.favIconUrl : "",
         });

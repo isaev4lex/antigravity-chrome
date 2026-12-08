@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Antigravity Chrome Native Messaging Host, Kernel-Verified Local IPC Broker,
-and Local Antigravity Conversation Bridge (v3.7.1).
+and Local Antigravity Conversation Bridge (v3.7.2).
 
 Security Architecture (OWASP Top 10 Hardened, macOS + Linux + Windows):
 - Zero TCP listeners: Binds an atomic 0600 AF_UNIX socket (macOS/Linux) or current-user-DACL Named Pipe (Windows).
@@ -79,7 +79,7 @@ from platform_security import (  # noqa: E402
 if IS_WINDOWS:
     import msvcrt
 
-BROKER_VERSION = "3.7.1"
+BROKER_VERSION = "3.7.2"
 MAX_SOCKET_LINE_BYTES = 16 * 1024 * 1024
 MAX_CHROME_FRAME_BYTES = 64 * 1024 * 1024
 MAX_HOST_TO_CHROME_BYTES = 980_000
@@ -3055,6 +3055,15 @@ class NativeBridgeBroker:
         self._sock_inode: int | None = None
         self._shutdown_lock = threading.Lock()
         self._stopping = False
+        self._self_script_path = os.path.abspath(__file__)
+        self._boot_script_sig = self._stat_self_script()
+
+    def _stat_self_script(self) -> tuple[int, int]:
+        try:
+            st = os.stat(self._self_script_path)
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return (0, 0)
 
     def _acquire_broker_lock(self) -> bool:
         return self._broker_lock.acquire()
@@ -3078,6 +3087,10 @@ class NativeBridgeBroker:
         self._sock_inode = sock_inode
         self._srv_sock = srv
         self._logger.write(f"Native broker v{BROKER_VERSION} listening on {self._sock_path}")
+        try:
+            self._chrome.send({"type": "broker_hello", "version": BROKER_VERSION})
+        except Exception:
+            pass
 
         self._hub_client.warm_caches_async()
         threading.Thread(target=self._accept_loop, args=(srv,), daemon=True).start()
@@ -3402,14 +3415,27 @@ class NativeBridgeBroker:
             )
 
     def _heartbeat_loop(self) -> None:
+        ticks = 0
         while not self._stopping:
-            time.sleep(25)
+            time.sleep(5)
             if self._stopping:
                 break
-            try:
-                self._chrome.send({"type": "ping", "ts": int(time.time() * 1000)})
-            except Exception:
-                self.shutdown(0)
+            ticks += 1
+            if self._boot_script_sig != (0, 0):
+                cur_sig = self._stat_self_script()
+                if cur_sig != (0, 0) and cur_sig != self._boot_script_sig:
+                    with self._pending_lock:
+                        busy = len(self._pending) > 0
+                    if not busy:
+                        self._logger.write("Detected updated native-host.py on disk; restarting broker")
+                        self.shutdown(0)
+                        return
+            if ticks >= 5:
+                ticks = 0
+                try:
+                    self._chrome.send({"type": "ping", "ts": int(time.time() * 1000)})
+                except Exception:
+                    self.shutdown(0)
 
     @staticmethod
     def _send_socket_json(
