@@ -105,15 +105,28 @@ def write_json(target_path: str, payload: dict) -> None:
     os.replace(tmp_path, target_path)
 
 hook_script = os.path.join(plugin_dir, "server", "pre-invocation-hook.py")
+hook_cmd = subprocess.list2cmdline([py_bin, hook_script])
 hooks_cfg = {
     "chrome-sidepanel-user-message": {
         "PreInvocation": [
             {
                 "type": "command",
-                "command": subprocess.list2cmdline([py_bin, hook_script]),
+                "command": hook_cmd,
                 "timeout": 5,
             }
-        ]
+        ],
+        "PreToolUse": [
+            {
+                "matcher": "call_mcp_tool|.*chrome-bridge.*|chrome_.*",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": hook_cmd,
+                        "timeout": 5,
+                    }
+                ],
+            }
+        ],
     }
 }
 write_json(os.path.join(plugin_dir, "hooks.json"), hooks_cfg)
@@ -124,7 +137,7 @@ mcp_cfg = {
             "command": node_bin,
             "args": ["${PLUGIN_ROOT}/server/mcp-server.mjs"],
             "env": {
-                "AG_CHROME_BRIDGE_VERSION": "3.7.0",
+                "AG_CHROME_BRIDGE_VERSION": "3.7.1",
                 "NODE_OPTIONS": "",
             },
         }
@@ -205,6 +218,6 @@ foreach ($regBase in @(
   Set-ItemProperty -Path $keyPath -Name "(Default)" -Value $ManifestJsonPath
 }
 
-Write-Host "Installed Antigravity for Chrome v3.7.0 at: $PluginDir"
+Write-Host "Installed Antigravity for Chrome v3.7.1 at: $PluginDir"
 Write-Host "Load unpacked extension in chrome://extensions from:"
 Write-Host "  $(Join-Path $PluginDir 'extension')"

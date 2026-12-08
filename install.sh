@@ -149,15 +149,28 @@ def write_json_atomic(target_path: str, payload: dict, mode: int) -> None:
 
 
 hook_script = os.path.join(plugin_dir, "server", "pre-invocation-hook.py")
+hook_cmd = f"{shlex.quote(py_bin)} {shlex.quote(hook_script)}"
 hooks_cfg = {
     "chrome-sidepanel-user-message": {
         "PreInvocation": [
             {
                 "type": "command",
-                "command": f"{shlex.quote(py_bin)} {shlex.quote(hook_script)}",
+                "command": hook_cmd,
                 "timeout": 5,
             }
-        ]
+        ],
+        "PreToolUse": [
+            {
+                "matcher": "call_mcp_tool|.*chrome-bridge.*|chrome_.*",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": hook_cmd,
+                        "timeout": 5,
+                    }
+                ],
+            }
+        ],
     }
 }
 write_json_atomic(os.path.join(plugin_dir, "hooks.json"), hooks_cfg, 0o644)
@@ -168,7 +181,7 @@ mcp_cfg = {
             "command": node_bin,
             "args": ["${PLUGIN_ROOT}/server/mcp-server.mjs"],
             "env": {
-                "AG_CHROME_BRIDGE_VERSION": "3.7.0",
+                "AG_CHROME_BRIDGE_VERSION": "3.7.1",
                 "NODE_OPTIONS": "",
             },
         }
@@ -310,6 +323,6 @@ for hf in sorted(glob.glob(os.path.join(daemon_dir, "hub_*.json")), key=os.path.
         continue
 PY
 
-echo "Installed Antigravity for Chrome v3.7.0 at: ${PLUGIN_DIR}"
+echo "Installed Antigravity for Chrome v3.7.1 at: ${PLUGIN_DIR}"
 echo "Load unpacked extension in chrome://extensions from:"
 echo "  ${PLUGIN_DIR}/extension"

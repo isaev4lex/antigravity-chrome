@@ -20,8 +20,9 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import url from "node:url";
+import { UploadFileGuard } from "./upload-file-guard.mjs";
 
-const SERVER_VERSION = "3.7.0";
+const SERVER_VERSION = "3.7.1";
 const RUNTIME_DIR = path.join(os.homedir(), ".gemini", "chrome-bridge");
 
 function resolveDefaultSocketEndpoint(homeDir = os.homedir(), platform = process.platform) {
@@ -319,8 +320,9 @@ class PersistentBridgeClient {
    * @param {string} action
    * @param {Record<string, any>} params
    * @param {number} timeoutMs
+   * @param {Record<string, any> | null} [meta]
    */
-  async invoke(action, params = {}, timeoutMs = 45_000) {
+  async invoke(action, params = {}, timeoutMs = 45_000, meta = null) {
     const sock = await this._ensureConnected();
     const reqId = `r_${++this._seq}_${Date.now()}`;
 
@@ -340,6 +342,7 @@ class PersistentBridgeClient {
             action,
             params,
             timeoutMs,
+            ...(meta && typeof meta === "object" ? { meta } : {}),
           }) + "\n"
         );
       } catch (err) {
@@ -514,7 +517,7 @@ class PersistentBridgeClient {
 }
 
 /**
- * Complete declarative catalog of all 25 Antigravity Chrome MCP tools.
+ * Complete declarative catalog of all 26 Antigravity Chrome MCP tools.
  */
 const TOOL_DEFINITIONS = [
   {
@@ -833,6 +836,50 @@ const TOOL_DEFINITIONS = [
     },
   },
   {
+    name: "chrome_upload_file",
+    action: "upload_file",
+    description:
+      "Attach a local document or image file (.pdf, .docx, .doc, .rtf, .txt, .csv, .png, .jpg, .webp, .heic, etc.) to an <input type='file'> (including hidden inputs, open Shadow DOM inputs, and dynamic 'Upload resume' / showOpenFilePicker buttons) with zero OS file-picker dialogs and zero focus stealing.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tabId: { type: "integer", description: "Target Chrome tabId" },
+        filePath: {
+          type: "string",
+          description: "Absolute path to local non-hidden regular file (<= 15 MiB) to attach",
+        },
+        selector: {
+          type: "string",
+          description: "Optional CSS selector for target <input type='file'> or wrapper container",
+        },
+        index: {
+          type: "integer",
+          description: "0-based match index when multiple <input type='file'> elements exist (default 0)",
+        },
+        triggerSelector: {
+          type: "string",
+          description:
+            "Optional CSS selector for an upload button/dropzone that dynamically creates a detached <input type='file'> or calls showOpenFilePicker()",
+        },
+        triggerText: {
+          type: "string",
+          description:
+            "Optional visible button label (e.g. 'Upload resume') to click while intercepting the native file picker",
+        },
+        frameUrlIncludes: {
+          type: "string",
+          description: "Optional embedded iframe URL substring (e.g. 'greenhouse' or 'lever')",
+        },
+        timeoutMs: {
+          type: "integer",
+          description: "Upload timeout in ms (default 20000)",
+        },
+      },
+      required: ["tabId", "filePath"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "chrome_press_key",
     action: "press_key",
     description:
@@ -1119,6 +1166,11 @@ class McpStdioServer {
 
     try {
       const validatedArgs = SchemaGuard.validate(spec.inputSchema, params?.arguments || {});
+      const callMeta = {
+        mcpCallId: crypto.randomUUID(),
+        mcpToolName: toolName,
+        mcpToolArgs: { ...validatedArgs },
+      };
       const savePath = validatedArgs.savePath;
       delete validatedArgs.savePath;
 
@@ -1137,7 +1189,67 @@ class McpStdioServer {
           ? Math.max(5000, validatedArgs.timeoutMs + 4000)
           : 45_000;
 
-      const res = await this._bridge.invoke(spec.action, validatedArgs, timeoutMs);
+      if (toolName === "chrome_upload_file") {
+        const filePayload = UploadFileGuard.readSafeForUpload(
+          validatedArgs.filePath,
+          ScreenshotFileGuard.BLOCKED_ROOTS
+        );
+        const uploadResult = await UploadFileGuard.executeUpload(
+          this._bridge,
+          validatedArgs,
+          filePayload,
+          timeoutMs,
+          callMeta
+        );
+        this._writeRpc({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [{ type: "text", text: JSON.stringify(uploadResult, null, 2) }],
+          },
+        });
+        return;
+      }
+
+      if (toolName === "chrome_open_tabs") {
+        let fleetRes;
+        try {
+          fleetRes = await this._bridge.invoke("open_tabs", validatedArgs, timeoutMs, callMeta);
+        } catch (openTabsErr) {
+          if (!/Unsupported browser action:\s*open_tabs/i.test(String(openTabsErr?.message || openTabsErr))) {
+            throw openTabsErr;
+          }
+          const urls = validatedArgs.urls || [];
+          if (urls.length === 0 || urls.length > 20) {
+            throw new Error("chrome_open_tabs requires between 1 and 20 URLs");
+          }
+          const opened = await Promise.all(
+            urls.map((targetUrl) =>
+              this._bridge.invoke(
+                "open_tab",
+                {
+                  url: targetUrl,
+                  ...(validatedArgs.waitForLoad !== undefined ? { waitForLoad: validatedArgs.waitForLoad } : {}),
+                  ...(validatedArgs.timeoutMs !== undefined ? { timeoutMs: validatedArgs.timeoutMs } : {}),
+                },
+                timeoutMs,
+                callMeta
+              )
+            )
+          );
+          fleetRes = { count: opened.length, tabs: opened };
+        }
+        this._writeRpc({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [{ type: "text", text: JSON.stringify(fleetRes, null, 2) }],
+          },
+        });
+        return;
+      }
+
+      const res = await this._bridge.invoke(spec.action, validatedArgs, timeoutMs, callMeta);
 
       if (toolName === "chrome_screenshot" && res?.dataBase64) {
         const mimeType = res.mimeType || "image/jpeg";
@@ -1190,6 +1302,7 @@ export {
   SchemaGuard,
   ScreenshotFileGuard,
   TOOL_DEFINITIONS,
+  UploadFileGuard,
   resolveDefaultSocketEndpoint,
 };
 

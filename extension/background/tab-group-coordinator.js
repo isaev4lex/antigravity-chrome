@@ -436,23 +436,15 @@ export class TabGroupCoordinator {
       }
     }
 
+    const unmatchedStored = [];
     for (const item of stored) {
-      let live = liveById.get(item.groupId);
-      if (
-        !live &&
-        item.conversationId &&
-        item.title &&
-        item.title !== TAB_GROUP_DEFAULTS.INITIAL_TITLE &&
-        item.title !== "New Chat"
-      ) {
-        live = liveGroups.find(
-          (g) =>
-            !this._groupsById.has(g.id) &&
-            g.color === TAB_GROUP_DEFAULTS.COLOR &&
-            g.title === item.title
-        );
+      const live = liveById.get(item.groupId);
+      if (!live) {
+        unmatchedStored.push(item);
+        continue;
       }
-      if (!live || this._groupsById.has(live.id)) continue;
+      if (this._groupsById.has(live.id)) continue;
+      if (item.conversationId && this._groupByConversation.has(item.conversationId)) continue;
       /** @type {GroupBinding} */
       const binding = {
         groupId: live.id,
@@ -466,6 +458,48 @@ export class TabGroupCoordinator {
       if (binding.conversationId) {
         this._groupByConversation.set(binding.conversationId, live.id);
       }
+    }
+
+    const unclaimedTitleCounts = new Map();
+    for (const item of unmatchedStored) {
+      if (
+        item.conversationId &&
+        item.title &&
+        item.title !== TAB_GROUP_DEFAULTS.INITIAL_TITLE &&
+        item.title !== "New Chat"
+      ) {
+        unclaimedTitleCounts.set(item.title, (unclaimedTitleCounts.get(item.title) || 0) + 1);
+      }
+    }
+
+    for (const item of unmatchedStored) {
+      if (
+        !item.conversationId ||
+        this._groupByConversation.has(item.conversationId) ||
+        !item.title ||
+        unclaimedTitleCounts.get(item.title) !== 1
+      ) {
+        continue;
+      }
+      const candidates = liveGroups.filter(
+        (g) =>
+          !this._groupsById.has(g.id) &&
+          g.color === TAB_GROUP_DEFAULTS.COLOR &&
+          g.title === item.title
+      );
+      if (candidates.length !== 1) continue;
+      const live = candidates[0];
+      /** @type {GroupBinding} */
+      const binding = {
+        groupId: live.id,
+        windowId: live.windowId,
+        conversationId: item.conversationId,
+        title: live.title || item.title || TAB_GROUP_DEFAULTS.INITIAL_TITLE,
+        model: item.model || "",
+        createdAt: item.createdAt || Date.now(),
+      };
+      this._groupsById.set(live.id, binding);
+      this._groupByConversation.set(binding.conversationId, live.id);
     }
 
     this._ready = true;
@@ -622,7 +656,10 @@ export class TabGroupCoordinator {
       groupTitle !== "New Chat"
     ) {
       const recovered = await recoverConversationByTitle(groupTitle).catch(() => null);
-      if (recovered?.conversationId) {
+      const existingBoundGid = recovered?.conversationId
+        ? this._groupByConversation.get(recovered.conversationId)
+        : null;
+      if (recovered?.conversationId && (existingBoundGid == null || existingBoundGid === gid)) {
         if (binding) {
           binding.conversationId = recovered.conversationId;
           if (recovered.model) binding.model = recovered.model;

@@ -30,6 +30,7 @@ AST_CHECK_FILES = [
 
 JS_FILES = [
     "server/mcp-server.mjs",
+    "server/upload-file-guard.mjs",
     "extension/background/constants.js",
     "extension/background/security-policy.js",
     "extension/background/settings-store.js",

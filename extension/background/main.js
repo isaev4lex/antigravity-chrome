@@ -327,7 +327,10 @@ class ExtensionApplication {
       }
       return await this.transport.callHost(
         "ag_find_conversation_by_title",
-        { title: groupTitle },
+        {
+          title: groupTitle,
+          excludeConversationIds: this.tabGroups.getBoundConversationIds(),
+        },
         5000
       );
     });

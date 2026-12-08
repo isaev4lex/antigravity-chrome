@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Antigravity Chrome Native Messaging Host, Kernel-Verified Local IPC Broker,
-and Local Antigravity Conversation Bridge (v3.7.0).
+and Local Antigravity Conversation Bridge (v3.7.1).
 
 Security Architecture (OWASP Top 10 Hardened, macOS + Linux + Windows):
 - Zero TCP listeners: Binds an atomic 0600 AF_UNIX socket (macOS/Linux) or current-user-DACL Named Pipe (Windows).
@@ -79,6 +79,7 @@ from platform_security import (  # noqa: E402
 if IS_WINDOWS:
     import msvcrt
 
+BROKER_VERSION = "3.7.1"
 MAX_SOCKET_LINE_BYTES = 16 * 1024 * 1024
 MAX_CHROME_FRAME_BYTES = 64 * 1024 * 1024
 MAX_HOST_TO_CHROME_BYTES = 980_000
@@ -89,6 +90,32 @@ AUDIT_LOG_MAX_BYTES = 2 * 1024 * 1024
 MODELS_CACHE_TTL_SECONDS = 30.0
 MODELS_BG_REFRESH_SECONDS = 10.0
 HUB_CACHE_TTL_SECONDS = 10.0
+CALLER_TICKET_TTL_SECONDS = 30.0
+IDENTITY_ARG_KEYS: tuple[str, ...] = (
+    "tabId",
+    "url",
+    "urls",
+    "filePath",
+    "savePath",
+    "ref",
+    "selector",
+    "query",
+    "text",
+    "urlIncludes",
+    "fromRef",
+    "toRef",
+    "fromSelector",
+    "toSelector",
+    "triggerSelector",
+    "triggerText",
+    "frameUrlIncludes",
+    "key",
+    "expression",
+    "method",
+    "mode",
+    "urlFilter",
+    "windowId",
+)
 
 MAX_ATTACHMENTS_PER_PROMPT = 8
 MAX_SINGLE_ATTACHMENT_BYTES = 25 * 1024 * 1024
@@ -201,6 +228,9 @@ MIME_TO_DEFAULT_EXT: dict[str, str] = {
 }
 
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+SENDER_UUID_RE = re.compile(
+    r"\bsender=([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\b"
+)
 MODEL_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{1,80}$")
 SAFE_EXT_RE = re.compile(r"^\.[a-z0-9]{1,16}$")
 MEDIA_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.[A-Za-z0-9]{1,16}$")
@@ -437,6 +467,12 @@ class AntigravityHubClient:
         self._title_cache: dict[str, tuple[float, str, bool]] = {}
         self._parent_conv_lock = threading.Lock()
         self._parent_conv_cache: dict[str, tuple[float, str]] = {}
+        self._default_ag_dir = os.path.abspath(self._ag_dir)
+        self._default_tickets_dir = os.path.join(self._home, ".gemini", "chrome-bridge", "caller-tickets")
+        self._caller_tickets_dir: str | None = None
+        self._caller_lock = threading.Lock()
+        self._mcp_call_bindings: dict[str, tuple[float, str, str]] = {}
+        self._claimed_step_slots: dict[tuple[str, str], tuple[float, set[int]]] = {}
         self._hub_cache_lock = threading.Lock()
         self._hub_cache: tuple[float, int, int, int, dict[str, Any]] | None = None
 
@@ -514,21 +550,109 @@ class AntigravityHubClient:
                 extracted.append((raw_name[idx:], c_args))
         return extracted
 
-    def _score_transcript_caller(
+    def _get_active_tickets_dir(self) -> str:
+        if self._caller_tickets_dir:
+            return self._caller_tickets_dir
+        if os.path.abspath(self._ag_dir) == self._default_ag_dir:
+            return self._default_tickets_dir
+        return os.path.join(self._ag_dir, "caller-tickets")
+
+    def _prune_caller_ledgers(self, now: float) -> None:
+        stale_calls = [k for k, (ts, _, _) in self._mcp_call_bindings.items() if (now - ts) > 120.0]
+        for k in stale_calls:
+            self._mcp_call_bindings.pop(k, None)
+        stale_steps = [k for k, (ts, _) in self._claimed_step_slots.items() if (now - ts) > 180.0]
+        for k in stale_steps:
+            self._claimed_step_slots.pop(k, None)
+
+    @classmethod
+    def _tool_args_match(
+        cls,
+        expected_args: dict[str, Any],
+        candidate_args: dict[str, Any],
+        *,
+        exact_keys: bool = False,
+        legacy_upload_eval: bool = False,
+    ) -> tuple[bool, int]:
+        keys = ("tabId", "frameUrlIncludes") if legacy_upload_eval else IDENTITY_ARG_KEYS
+        bonus = 0
+        for key in keys:
+            req_val = expected_args.get(key)
+            cand_val = candidate_args.get(key)
+            req_present = req_val is not None and req_val != ""
+            cand_present = cand_val is not None and cand_val != ""
+            if req_present:
+                if not cand_present or cand_val != req_val:
+                    return (False, 0)
+                bonus += 500
+            elif exact_keys and cand_present:
+                return (False, 0)
+        return (True, bonus)
+
+    def _consume_caller_ticket(
         self,
-        tr_path: str,
-        expected_tool: str,
-        params: dict[str, Any],
-    ) -> int:
+        effective_tool: str,
+        effective_args: dict[str, Any],
+        exact_keys: bool,
+        now: float,
+    ) -> str:
+        tickets_dir = self._get_active_tickets_dir()
+        try:
+            if os.path.islink(tickets_dir) or not os.path.isdir(tickets_dir):
+                return ""
+            st_dir = os.lstat(tickets_dir)
+            if getattr(os, "getuid", None) is not None and st_dir.st_uid != os.getuid():
+                return ""
+            names = sorted(
+                n for n in os.listdir(tickets_dir) if n.endswith(".json") and not n.startswith(".")
+            )
+        except OSError:
+            return ""
+
+        for name in names:
+            tpath = os.path.join(tickets_dir, name)
+            try:
+                if os.path.islink(tpath):
+                    os.unlink(tpath)
+                    continue
+                with open(tpath, "r", encoding="utf-8") as fh:
+                    item = json.load(fh)
+            except Exception:
+                self._unlink_quiet(tpath)
+                continue
+
+            ts = float(item.get("ts") or 0.0) if isinstance(item, dict) else 0.0
+            if not isinstance(item, dict) or (ts > 0.0 and (now - ts) > CALLER_TICKET_TTL_SECONDS):
+                self._unlink_quiet(tpath)
+                continue
+
+            t_cid = str(item.get("conversationId") or "").strip()
+            t_tool = str(item.get("toolName") or "").strip()
+            t_args = self._decode_transcript_args(item.get("args"))
+            if not UUID_RE.match(t_cid):
+                self._unlink_quiet(tpath)
+                continue
+            if effective_tool and t_tool != effective_tool:
+                continue
+            matched, _ = self._tool_args_match(effective_args, t_args, exact_keys=exact_keys)
+            if not matched:
+                continue
+
+            self._unlink_quiet(tpath)
+            return t_cid
+        return ""
+
+    @staticmethod
+    def _read_transcript_steps_tail(tr_path: str, max_bytes: int = 131072) -> list[dict[str, Any]]:
         try:
             size = os.path.getsize(tr_path)
             with open(tr_path, "rb") as fh:
-                if size > 65536:
-                    fh.seek(size - 65536)
+                if size > max_bytes:
+                    fh.seek(size - max_bytes)
                     fh.readline()
                 raw_lines = fh.read().decode("utf-8", errors="replace").splitlines()
         except OSError:
-            return 0
+            return []
 
         steps: list[dict[str, Any]] = []
         for line in raw_lines:
@@ -540,48 +664,199 @@ class AntigravityHubClient:
                     steps.append(parsed)
             except json.JSONDecodeError:
                 continue
+        return steps
 
+    def _find_unclaimed_step_match(
+        self,
+        cid: str,
+        tr_path: str,
+        effective_tool: str,
+        effective_args: dict[str, Any],
+        *,
+        exact_keys: bool = False,
+        allow_legacy_upload: bool = True,
+    ) -> tuple[int, tuple[str, str], int] | None:
+        steps = self._read_transcript_steps_tail(tr_path)
         if not steps:
-            return 0
+            return None
 
-        best_score = 0
-        seen_planner = False
-        for step in reversed(steps[-24:]):
+        last_planner_idx = -1
+        for idx in range(len(steps) - 1, -1, -1):
+            if steps[idx].get("type") == "PLANNER_RESPONSE":
+                last_planner_idx = idx
+                break
+        if last_planner_idx < 0:
+            return None
+
+        trailing = steps[last_planner_idx + 1 :]
+        if any(s.get("type") == "USER_INPUT" for s in trailing):
+            return None
+
+        planner = steps[last_planner_idx]
+        raw_calls = planner.get("tool_calls")
+        if not isinstance(raw_calls, list) or not raw_calls:
+            return None
+
+        completed_generics = sum(1 for s in trailing if s.get("type") == "GENERIC")
+        if completed_generics >= len(raw_calls):
+            return None
+
+        step_uid = f"{planner.get('step_index', last_planner_idx)}:{planner.get('created_at', '')}:{len(raw_calls)}"
+        step_key = (cid, step_uid)
+        claimed_entry = self._claimed_step_slots.get(step_key)
+        claimed_indices = claimed_entry[1] if claimed_entry is not None else set()
+
+        best: tuple[int, tuple[str, str], int] | None = None
+        for slot_idx, (tool_name, tool_args) in enumerate(self._extract_chrome_tool_calls(planner)):
+            if slot_idx in claimed_indices:
+                continue
+            is_legacy_up = (
+                allow_legacy_upload
+                and effective_tool == "chrome_eval"
+                and tool_name == "chrome_upload_file"
+            )
+            if effective_tool and tool_name != effective_tool and not is_legacy_up:
+                continue
+            ok, arg_bonus = self._tool_args_match(
+                effective_args,
+                tool_args,
+                exact_keys=exact_keys,
+                legacy_upload_eval=is_legacy_up,
+            )
+            if not ok:
+                continue
+            score = 1600 + arg_bonus
+            if best is None or score > best[0]:
+                best = (score, step_key, slot_idx)
+        return best
+
+    def _claim_step_slot(self, step_key: tuple[str, str], slot_idx: int, now: float) -> None:
+        entry = self._claimed_step_slots.get(step_key)
+        if entry is None:
+            self._claimed_step_slots[step_key] = (now, {slot_idx})
+        else:
+            entry[1].add(slot_idx)
+            self._claimed_step_slots[step_key] = (now, entry[1])
+
+    def _score_transcript_caller(
+        self,
+        tr_path: str,
+        expected_tool: str,
+        params: dict[str, Any],
+    ) -> int:
+        match = self._find_unclaimed_step_match(
+            "__probe__",
+            tr_path,
+            expected_tool,
+            params if isinstance(params, dict) else {},
+            exact_keys=False,
+            allow_legacy_upload=True,
+        )
+        return match[0] if match is not None else 0
+
+    @staticmethod
+    def _extract_spawned_subagent_cid(content: str) -> str:
+        if not content or "Command exited with code" in content or "Showing lines " in content:
+            return ""
+        stripped = content.strip()
+        json_slice = ""
+        if stripped.startswith("{"):
+            json_slice = stripped
+        else:
+            marker_pos = stripped.find("Created the following subagent:")
+            if marker_pos >= 0:
+                brace_pos = stripped.find("{", marker_pos)
+                if brace_pos >= 0:
+                    json_slice = stripped[brace_pos:]
+        if not json_slice:
+            return ""
+        try:
+            obj, _ = json.JSONDecoder().raw_decode(json_slice)
+        except Exception:
+            return ""
+        if not isinstance(obj, dict):
+            return ""
+        nested = obj.get("result") if isinstance(obj.get("result"), dict) else {}
+        cand = str(obj.get("conversationId") or nested.get("conversationId") or "").strip()
+        return cand if UUID_RE.match(cand) else ""
+
+    @classmethod
+    def _transcript_proves_subagent_parent(cls, parent_tr_path: str, child_cid: str) -> bool:
+        needle_b = child_cid.encode("ascii")
+        try:
+            size = os.path.getsize(parent_tr_path)
+            with open(parent_tr_path, "rb") as fh:
+                if size > 524288:
+                    fh.seek(size - 524288)
+                    fh.readline()
+                blob = fh.read()
+        except OSError:
+            return False
+
+        if needle_b not in blob:
+            return False
+
+        remaining_generics = 0
+        for line in blob.decode("utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                step = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(step, dict):
+                continue
             stype = step.get("type")
             if stype == "PLANNER_RESPONSE":
-                raw_calls = step.get("tool_calls")
-                has_any_tools = isinstance(raw_calls, list) and len(raw_calls) > 0
-                if not seen_planner and not has_any_tools:
-                    # Turn already concluded with a plain assistant message
-                    return 0
-                chrome_calls = self._extract_chrome_tool_calls(step)
-                for tool_name, tool_args in chrome_calls:
-                    score = 200 if seen_planner else 600
-                    if expected_tool and tool_name == expected_tool:
-                        score += 1000 if not seen_planner else 300
-                    for key in ("tabId", "url", "ref", "selector"):
-                        req_val = params.get(key)
-                        if req_val is not None and req_val != "" and tool_args.get(key) == req_val:
-                            score += 500
-                    req_urls = params.get("urls")
-                    arg_urls = tool_args.get("urls")
-                    if (
-                        isinstance(req_urls, list)
-                        and req_urls
-                        and isinstance(arg_urls, list)
-                        and req_urls == arg_urls
-                    ):
-                        score += 500
-                    if score > best_score:
-                        best_score = score
-                seen_planner = True
-            elif stype == "USER_INPUT" and seen_planner:
-                break
+                raw_calls = step.get("tool_calls") if isinstance(step.get("tool_calls"), list) else []
+                has_spawn = any(
+                    isinstance(tc, dict) and tc.get("name") in ("invoke_subagent", "run_workflow")
+                    for tc in raw_calls
+                )
+                remaining_generics = len(raw_calls) if has_spawn else 0
+            elif stype == "USER_INPUT":
+                remaining_generics = 0
+            elif stype == "GENERIC" and remaining_generics > 0:
+                remaining_generics -= 1
+                if cls._extract_spawned_subagent_cid(str(step.get("content") or "")) == child_cid:
+                    return True
+        return False
 
-        return best_score
+    @staticmethod
+    def _inspect_child_first_step(child_tr_path: str) -> tuple[bool, str]:
+        try:
+            with open(child_tr_path, "rb") as fh:
+                head = fh.read(8192).decode("utf-8", errors="replace")
+        except OSError:
+            return (False, "")
+        for line in head.splitlines():
+            if not line.strip():
+                continue
+            try:
+                first_step = json.loads(line)
+            except json.JSONDecodeError:
+                return (False, "")
+            if not isinstance(first_step, dict):
+                return (False, "")
+            stype = first_step.get("type")
+            if stype == "USER_INPUT":
+                return (True, "")
+            if stype == "SYSTEM_MESSAGE":
+                m = SENDER_UUID_RE.search(str(first_step.get("content") or ""))
+                return (False, m.group(1) if m else "")
+            return (False, "")
+        return (False, "")
 
     def _find_spawning_parent_cid(self, child_cid: str, brain_dir: str) -> str:
-        needle_b = child_cid.encode("ascii")
+        child_tr = os.path.join(brain_dir, child_cid, ".system_generated", "logs", "transcript.jsonl")
+        is_top_level_user, sender_hint = self._inspect_child_first_step(child_tr)
+        if is_top_level_user:
+            return ""
+        if sender_hint and sender_hint != child_cid:
+            hint_tr = os.path.join(brain_dir, sender_hint, ".system_generated", "logs", "transcript.jsonl")
+            if self._transcript_proves_subagent_parent(hint_tr, child_cid):
+                return sender_hint
+
         now = time.time()
         candidates: list[tuple[float, str, str]] = []
         try:
@@ -600,87 +875,216 @@ class AntigravityHubClient:
 
         candidates.sort(key=lambda item: item[0], reverse=True)
         for _mtime, cand_cid, tr_path in candidates[:24]:
-            try:
-                size = os.path.getsize(tr_path)
-                with open(tr_path, "rb") as fh:
-                    if size > 524288:
-                        fh.seek(size - 524288)
-                    blob = fh.read()
-                if needle_b in blob and (b"invoke_subagent" in blob or b"run_workflow" in blob):
-                    return cand_cid
-            except OSError:
-                continue
+            if self._transcript_proves_subagent_parent(tr_path, child_cid):
+                return cand_cid
         return ""
 
+    def _lookup_hub_root_cid(self, cid: str) -> str:
+        hub = self._discover_verified_hub()
+        if hub is None:
+            return ""
+        try:
+            conv = self._post_conversation_rpc(hub, "GetConversation", {"conversationId": cid})
+        except Exception:
+            return ""
+        if not isinstance(conv, dict) or not isinstance(conv.get("metadata"), dict):
+            return ""
+        meta = conv["metadata"]
+        root_cid = str(meta.get("rootConversationId") or "").strip()
+        if UUID_RE.match(root_cid):
+            return root_cid
+        parent_cid = str(meta.get("parentConversationId") or "").strip()
+        if not parent_cid:
+            return cid
+        return ""
+
+    def _cache_resolved_root(self, cid: str, root_cid: str, now: float) -> None:
+        with self._parent_conv_lock:
+            if len(self._parent_conv_cache) > 256:
+                self._parent_conv_cache.clear()
+            self._parent_conv_cache[cid] = (now, root_cid)
+
     def _resolve_root_conversation_id(self, cid: str, brain_dir: str) -> str:
-        current = cid
+        if not UUID_RE.match(cid):
+            return cid
         now = time.time()
+        with self._parent_conv_lock:
+            cached = self._parent_conv_cache.get(cid)
+        if cached is not None and (now - cached[0]) < 300.0:
+            return cached[1]
+
+        hub_root = self._lookup_hub_root_cid(cid)
+        if hub_root:
+            self._cache_resolved_root(cid, hub_root, now)
+            return hub_root
+
+        current = cid
         for _hop in range(3):
-            with self._parent_conv_lock:
-                cached = self._parent_conv_cache.get(current)
-            if cached is not None and (now - cached[0]) < 300.0:
-                parent_cid = cached[1]
-            else:
-                parent_cid = self._find_spawning_parent_cid(current, brain_dir)
-                with self._parent_conv_lock:
-                    if len(self._parent_conv_cache) > 256:
-                        self._parent_conv_cache.clear()
-                    self._parent_conv_cache[current] = (now, parent_cid)
+            parent_cid = self._find_spawning_parent_cid(current, brain_dir)
             if not parent_cid or parent_cid == current:
                 break
             current = parent_cid
+        self._cache_resolved_root(cid, current, now)
         return current
+
+    def _scan_inflight_transcript_matches(
+        self,
+        brain_dir: str,
+        effective_tool: str,
+        effective_args: dict[str, Any],
+        *,
+        exact_keys: bool,
+        allow_legacy_upload: bool,
+        now: float,
+    ) -> list[tuple[int, float, str, tuple[str, str], int]]:
+        candidates: list[tuple[float, str, str]] = []
+        try:
+            for entry in os.scandir(brain_dir):
+                if not entry.is_dir() or not UUID_RE.match(entry.name):
+                    continue
+                tr_path = os.path.join(entry.path, ".system_generated", "logs", "transcript.jsonl")
+                try:
+                    st = os.stat(tr_path)
+                except OSError:
+                    continue
+                if now - st.st_mtime <= 120.0:
+                    candidates.append((st.st_mtime, entry.name, tr_path))
+        except OSError:
+            return []
+
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        matches: list[tuple[int, float, str, tuple[str, str], int]] = []
+        for mtime, cid, tr_path in candidates[:20]:
+            m = self._find_unclaimed_step_match(
+                cid,
+                tr_path,
+                effective_tool,
+                effective_args,
+                exact_keys=exact_keys,
+                allow_legacy_upload=allow_legacy_upload,
+            )
+            if m is not None:
+                matches.append((m[0], mtime, cid, m[1], m[2]))
+        matches.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return matches
+
+    def _disambiguate_tied_matches(
+        self,
+        tied: list[tuple[int, float, str, tuple[str, str], int]],
+        brain_dir: str,
+    ) -> tuple[int, float, str, tuple[str, str], int] | None:
+        if len(tied) == 1:
+            return tied[0]
+
+        hub = self._discover_verified_hub()
+        filtered = tied
+        if hub is not None:
+            running: list[tuple[int, float, str, tuple[str, str], int]] = []
+            for item in tied:
+                try:
+                    conv = self._post_conversation_rpc(hub, "GetConversation", {"conversationId": item[2]})
+                    if str((conv.get("state") or {}).get("runState") or "") == "RUN_STATE_RUNNING":
+                        running.append(item)
+                except Exception:
+                    continue
+            if running:
+                filtered = running
+
+        roots = {self._resolve_root_conversation_id(item[2], brain_dir) for item in filtered}
+        if len(roots) > 1:
+            return None
+        return filtered[0]
 
     def detect_active_browser_caller(
         self,
         action_name: str = "",
         params: dict[str, Any] | None = None,
+        meta: dict[str, Any] | None = None,
     ) -> tuple[str, str]:
         """
-        Identifies which Antigravity conversationId is actively invoking Chrome MCP tools
-        by parsing structured `PLANNER_RESPONSE.tool_calls` entries in recent transcripts
-        (and resolving child subagents back to their root parent conversation's Tab Group).
+        Deterministically resolves the calling Antigravity root `conversationId`:
+        1. Reuses existing `mcpCallId` binding for multi-step compound calls (`chrome_upload_file`).
+        2. Consumes synchronous `PreToolUse` caller ticket written by `pre-invocation-hook.py`.
+        3. Matches strictly unclaimed slots in the final uncompleted `PLANNER_RESPONSE` step,
+           resolving subagents to their root conversation via verified `GetConversation` metadata.
         """
         brain_dir = os.path.join(self._ag_dir, "brain")
+        safe_params = params if isinstance(params, dict) else {}
+        safe_meta = meta if isinstance(meta, dict) else {}
+        mcp_call_id = str(safe_meta.get("mcpCallId") or "").strip()
+        meta_tool = str(safe_meta.get("mcpToolName") or "").strip()
+        effective_tool = meta_tool or (f"chrome_{action_name}" if action_name else "")
+        raw_meta_args = safe_meta.get("mcpToolArgs")
+        effective_args = raw_meta_args if isinstance(raw_meta_args, dict) else safe_params
+        exact_keys = bool(meta_tool)
+        allow_legacy_upload = not exact_keys
+
+        now = time.time()
+        with self._caller_lock:
+            self._prune_caller_ledgers(now)
+            if mcp_call_id and mcp_call_id in self._mcp_call_bindings:
+                _, bound_cid, bound_title = self._mcp_call_bindings[mcp_call_id]
+                return (bound_cid, bound_title)
+            ticket_cid = self._consume_caller_ticket(effective_tool, effective_args, exact_keys, now)
+            if ticket_cid:
+                ticket_tr = os.path.join(brain_dir, ticket_cid, ".system_generated", "logs", "transcript.jsonl")
+                slot_match = self._find_unclaimed_step_match(
+                    ticket_cid,
+                    ticket_tr,
+                    effective_tool,
+                    effective_args,
+                    exact_keys=exact_keys,
+                    allow_legacy_upload=allow_legacy_upload,
+                )
+                if slot_match is not None:
+                    self._claim_step_slot(slot_match[1], slot_match[2], now)
+
+        if ticket_cid:
+            root_cid = self._resolve_root_conversation_id(ticket_cid, brain_dir)
+            title = str(self.get_conversation_title(root_cid).get("title") or "")
+            if mcp_call_id:
+                with self._caller_lock:
+                    self._mcp_call_bindings[mcp_call_id] = (time.time(), root_cid, title)
+            return (root_cid, title)
+
         if not os.path.isdir(brain_dir):
             return ("", "")
 
-        expected_tool = f"chrome_{action_name}" if action_name else ""
-        safe_params = params if isinstance(params, dict) else {}
-
-        for attempt in range(2):
+        for attempt in range(12):
             now = time.time()
-            candidates: list[tuple[float, str, str]] = []
-            try:
-                for entry in os.scandir(brain_dir):
-                    if not entry.is_dir() or not UUID_RE.match(entry.name):
-                        continue
-                    tr_path = os.path.join(entry.path, ".system_generated", "logs", "transcript.jsonl")
-                    try:
-                        st = os.stat(tr_path)
-                    except OSError:
-                        continue
-                    if now - st.st_mtime <= 60.0:
-                        candidates.append((st.st_mtime, entry.name, tr_path))
-            except OSError:
+            chosen: tuple[int, float, str, tuple[str, str], int] | None = None
+            saw_ambiguous_tie = False
+            with self._caller_lock:
+                matches = self._scan_inflight_transcript_matches(
+                    brain_dir,
+                    effective_tool,
+                    effective_args,
+                    exact_keys=exact_keys,
+                    allow_legacy_upload=allow_legacy_upload,
+                    now=now,
+                )
+                if matches:
+                    top_score = matches[0][0]
+                    tied = [m for m in matches if m[0] == top_score]
+                    chosen = self._disambiguate_tied_matches(tied, brain_dir)
+                    if chosen is not None:
+                        self._claim_step_slot(chosen[3], chosen[4], now)
+                    else:
+                        saw_ambiguous_tie = True
+
+            if saw_ambiguous_tie:
                 return ("", "")
 
-            candidates.sort(key=lambda item: item[0], reverse=True)
-            scored: list[tuple[int, float, str]] = []
-            for mtime, cid, tr_path in candidates[:16]:
-                score = self._score_transcript_caller(tr_path, expected_tool, safe_params)
-                if score > 0:
-                    scored.append((score, mtime, cid))
+            if chosen is not None:
+                root_cid = self._resolve_root_conversation_id(chosen[2], brain_dir)
+                title = str(self.get_conversation_title(root_cid).get("title") or "")
+                if mcp_call_id:
+                    with self._caller_lock:
+                        self._mcp_call_bindings[mcp_call_id] = (time.time(), root_cid, title)
+                return (root_cid, title)
 
-            if scored:
-                scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
-                winner_cid = scored[0][2]
-                root_cid = self._resolve_root_conversation_id(winner_cid, brain_dir)
-                title_info = self.get_conversation_title(root_cid)
-                return (root_cid, title_info.get("title") or "")
-
-            if attempt == 0:
-                time.sleep(0.035)
+            if attempt < 11:
+                time.sleep(0.025)
 
         return ("", "")
 
@@ -694,7 +1098,10 @@ class AntigravityHubClient:
         if method == "ag_check_conversations":
             return self.check_conversations(params.get("conversationIds"))
         if method == "ag_find_conversation_by_title":
-            return self.find_conversation_by_title(str(params.get("title") or ""))
+            return self.find_conversation_by_title(
+                str(params.get("title") or ""),
+                params.get("excludeConversationIds"),
+            )
         if method == "ag_send_prompt":
             return self.send_prompt(params)
         if method == "ag_get_media_preview":
@@ -1135,11 +1542,20 @@ class AntigravityHubClient:
             return collapsed
         return collapsed[: max_len - 3].rstrip() + "..."
 
-    def find_conversation_by_title(self, raw_title: str) -> dict[str, Any]:
+    def find_conversation_by_title(
+        self,
+        raw_title: str,
+        exclude_ids: Any = None,
+    ) -> dict[str, Any]:
         target = re.sub(r"\s+", " ", str(raw_title or "")).strip()
         if not target or target in ("Antigravity", "New Chat"):
             return {"conversationId": "", "title": "", "model": ""}
 
+        excluded = {
+            str(x).strip()
+            for x in (exclude_ids if isinstance(exclude_ids, list) else [])
+            if UUID_RE.match(str(x or "").strip())
+        }
         prefix = target[:-3].rstrip() if target.endswith("...") and len(target) >= 12 else ""
 
         hub = self._discover_verified_hub()
@@ -1159,11 +1575,18 @@ class AntigravityHubClient:
         if not isinstance(conversations, list):
             return {"conversationId": "", "title": "", "model": ""}
 
+        matches: list[tuple[str, str]] = []
         for conv in conversations:
             if not isinstance(conv, dict):
                 continue
             cid = str(conv.get("id") or "").strip()
-            if not UUID_RE.match(cid):
+            if not UUID_RE.match(cid) or cid in excluded:
+                continue
+            meta = conv.get("metadata") if isinstance(conv.get("metadata"), dict) else {}
+            if meta.get("parentConversationId"):
+                continue
+            root_meta = str(meta.get("rootConversationId") or "").strip()
+            if root_meta and root_meta != cid:
                 continue
             annotations = conv.get("annotations") or {}
             if annotations.get("archived") is True:
@@ -1182,13 +1605,18 @@ class AntigravityHubClient:
                 or (bool(prefix) and resolved.startswith(prefix))
             )
             if matched:
-                _, _, detected_model = self._read_transcript_tail(cid, is_running=False, max_messages=4)
-                return {
-                    "conversationId": cid,
-                    "title": resolved,
-                    "model": detected_model,
-                }
-        return {"conversationId": "", "title": "", "model": ""}
+                matches.append((cid, resolved))
+
+        if len(matches) != 1:
+            return {"conversationId": "", "title": "", "model": ""}
+
+        win_cid, win_title = matches[0]
+        _, _, detected_model = self._read_transcript_tail(win_cid, is_running=False, max_messages=4)
+        return {
+            "conversationId": win_cid,
+            "title": win_title,
+            "model": detected_model,
+        }
 
     def get_conversation_title(self, conversation_id: str, bypass_cache: bool = False) -> dict[str, Any]:
         cid = conversation_id.strip()
@@ -2649,7 +3077,7 @@ class NativeBridgeBroker:
         srv, sock_inode = create_ipc_listener(self._sock_path)
         self._sock_inode = sock_inode
         self._srv_sock = srv
-        self._logger.write(f"Native broker v3.7.0 listening on {self._sock_path}")
+        self._logger.write(f"Native broker v{BROKER_VERSION} listening on {self._sock_path}")
 
         self._hub_client.warm_caches_async()
         threading.Thread(target=self._accept_loop, args=(srv,), daemon=True).start()
@@ -2736,7 +3164,12 @@ class NativeBridgeBroker:
 
         action_name = msg["action"]
         req_params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
-        source_cid, source_title = self._hub_client.detect_active_browser_caller(action_name, req_params)
+        req_meta = msg.get("meta") if isinstance(msg.get("meta"), dict) else None
+        source_cid, source_title = self._hub_client.detect_active_browser_caller(
+            action_name,
+            req_params,
+            req_meta,
+        )
         try:
             self._chrome.send(
                 {

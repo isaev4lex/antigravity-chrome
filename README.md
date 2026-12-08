@@ -18,7 +18,7 @@ Standard browser automation workflows force an unacceptable security and UX trad
 
 ```mermaid
 flowchart LR
-  AG["Google Antigravity\n(language_server on macOS / Linux / Windows)"] -->|stdio JSON-RPC 2.0| MCP["mcp-server.mjs\n(PersistentBridgeClient, 25 tools)"]
+  AG["Google Antigravity\n(language_server on macOS / Linux / Windows)"] -->|stdio JSON-RPC 2.0| MCP["mcp-server.mjs\n(PersistentBridgeClient, 26 tools)"]
   MCP -->|0600 Unix Socket or SDDL Named Pipe\nKernel PID/UID/SID + argv/envp + Signature\n+ 256-bit CSPRNG token| NH["native-host.py\n(NativeBridgeBroker)"]
   NH -->|Chrome Native Messaging\n32-bit LE length-prefixed stdio| EXT["Antigravity MV3 Extension\n(Capability Membrane + Side Panel + HUD)"]
 ```
@@ -53,6 +53,7 @@ server/
 ├── platform_security.py               # Cross-platform kernel inspectors (XNU / Linux /proc / Win32) & signature verifiers
 ├── win32_ipc.py                       # Windows SDDL OVERLAPPED Named Pipe + NT PEB / WinVerifyTrust inspector
 ├── mcp-server.mjs                     # SchemaGuard + ScreenshotFileGuard + PersistentBridgeClient + McpStdioServer
+├── upload-file-guard.mjs              # UploadFileGuard (OWASP-hardened local file reader & zero-dialog DOM/picker injector)
 └── pre-invocation-hook.py             # Antigravity PreInvocation hook injecting visible USER_INPUT steps from Side Panel
 plugin/
 ├── plugin.json                        # Antigravity plugin manifest
@@ -165,7 +166,7 @@ python3 scripts/test.py
 | `⌘⇧E` / `Ctrl+Shift+E` | Open and focus the Side Panel prompt input |
 | `⌘⇧X` / `Ctrl+Shift+X` | Immediately stop all active browser actions and detach debugger |
 
-## 25 MCP Tools Reference
+## 26 MCP Tools Reference
 
 | Tool | Debugger Bar | Description |
 | :--- | :---: | :--- |
@@ -186,6 +187,7 @@ python3 scripts/test.py
 | `chrome_drag` | Auto-detaches | Drag smoothly between elements/coordinates with Bezier vector trail |
 | `chrome_type` | Auto-detaches | Focus target, optional cross-platform `clear`, type UTF-8 text, auto-redact sensitive fields |
 | `chrome_select_option` | No | Select native `<select>` option by `value`, `label`, or `optionIndex` |
+| `chrome_upload_file` | Auto-detaches | Attach local document/image to `<input type="file">`, Shadow DOM inputs, or dynamic upload buttons without opening OS file dialogs |
 | `chrome_press_key` | Auto-detaches | Send trusted key press with optional modifiers |
 | `chrome_scroll` | Auto-detaches | Scroll window or scrollable container (`ref` or `selector`) |
 | `chrome_handle_dialog` | Auto-detaches | Accept or dismiss `alert`, `confirm`, `prompt`, or `beforeunload` modal dialogs |

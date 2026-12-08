@@ -383,6 +383,251 @@ class ServerSecurityTests(unittest.TestCase):
             self.assertEqual(sub_winner, cid_real)
             self.assertEqual(sub_title, "Title-3333")
 
+    def test_cross_conversation_isolation_and_concurrent_caller_attribution(self) -> None:
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cid_a = "11111111-aaaa-4444-8888-aaaaaaaaaaaa"
+            cid_b = "22222222-bbbb-4444-8888-bbbbbbbbbbbb"
+            cid_c = "33333333-cccc-4444-8888-cccccccccccc"
+            cid_sub_a = "44444444-dddd-4444-8888-dddddddddddd"
+
+            def tr_file(cid: str) -> str:
+                p = os.path.join(tmp, "brain", cid, ".system_generated", "logs")
+                os.makedirs(p, exist_ok=True)
+                return os.path.join(p, "transcript.jsonl")
+
+            def write_steps(cid: str, steps: list[dict]) -> None:
+                with open(tr_file(cid), "w", encoding="utf-8") as fh:
+                    for idx, s in enumerate(steps):
+                        row = {"step_index": idx, "created_at": "2026-12-08T15:00:00Z", **s}
+                        fh.write(json.dumps(row) + "\n")
+
+            # 1. Chat A spawned real subagent cid_sub_a AND ran a diagnostic command printing cid_b & cid_c UUIDs
+            write_steps(
+                cid_a,
+                [
+                    {"type": "USER_INPUT", "content": "<USER_REQUEST>Inspect brain logs</USER_REQUEST>"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "tool_calls": [{"name": "invoke_subagent", "args": {"Role": "Auditor"}}],
+                    },
+                    {
+                        "type": "GENERIC",
+                        "content": (
+                            "Created At: 2026-12-08T16:00:00+02:00\n"
+                            "Completed At: 2026-12-08T16:00:01+02:00\n"
+                            "Created the following subagent:\n"
+                            + json.dumps({"conversationId": cid_sub_a}, indent=2)
+                        ),
+                    },
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "tool_calls": [{"name": "run_command", "args": {"CommandLine": "ls brain"}}],
+                    },
+                    {
+                        "type": "GENERIC",
+                        "content": (
+                            "Command exited with code 0.\n\nCommand output:\n"
+                            f"{cid_b} invoke_subagent {cid_c} run_workflow "
+                            + json.dumps({"conversationId": cid_b})
+                        ),
+                    },
+                ],
+            )
+            write_steps(
+                cid_b,
+                [{"type": "USER_INPUT", "content": "<USER_REQUEST>Build monitoring dashboard</USER_REQUEST>"}],
+            )
+            write_steps(
+                cid_c,
+                [{"type": "USER_INPUT", "content": "<USER_REQUEST>Check mail</USER_REQUEST>"}],
+            )
+            write_steps(
+                cid_sub_a,
+                [
+                    {
+                        "type": "SYSTEM_MESSAGE",
+                        "content": f"<SYSTEM_MESSAGE>\n[Message] sender={cid_a}\nAudit repo\n</SYSTEM_MESSAGE>",
+                    }
+                ],
+            )
+
+            client = nh.AntigravityHubClient(mock.MagicMock(), mock.MagicMock(), mock.MagicMock())
+            client._ag_dir = tmp
+            client.get_conversation_title = lambda c, **_kw: {"title": f"Chat-{c[:4]}"}
+            brain_dir = os.path.join(tmp, "brain")
+
+            self.assertEqual(client._resolve_root_conversation_id(cid_b, brain_dir), cid_b)
+            self.assertEqual(client._resolve_root_conversation_id(cid_c, brain_dir), cid_c)
+            self.assertEqual(client._resolve_root_conversation_id(cid_a, brain_dir), cid_a)
+            self.assertEqual(client._resolve_root_conversation_id(cid_sub_a, brain_dir), cid_a)
+
+            # 2. Completed chrome_list_tabs step in Chat A + active run_command in Chat A MUST score 0,
+            #    and delayed 60ms transcript flush in Chat B MUST resolve to Chat B (never Chat A!)
+            write_steps(
+                cid_a,
+                [
+                    {"type": "USER_INPUT", "content": "Check tabs then run pytest"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "tool_calls": [
+                            {
+                                "name": "call_mcp_tool",
+                                "args": {
+                                    "ServerName": "chrome-bridge_local_chrome",
+                                    "ToolName": "chrome_list_tabs",
+                                    "Arguments": {},
+                                },
+                            },
+                            {"name": "run_command", "args": {"CommandLine": "pytest -q"}},
+                        ],
+                    },
+                    {"type": "GENERIC", "content": '{"isolationMode":"conversation_tab_group_only","tabs":[]}'},
+                ],
+            )
+
+            # First call claims Chat A's single chrome_list_tabs slot while pytest is still running
+            first_cid, _ = client.detect_active_browser_caller(
+                "list_tabs",
+                {},
+                {"mcpCallId": "call-a-1", "mcpToolName": "chrome_list_tabs", "mcpToolArgs": {}},
+            )
+            self.assertEqual(first_cid, cid_a)
+
+            # 60ms later, Chat B flushes its own chrome_list_tabs({}) while Chat A's pytest is STILL running
+            def delayed_flush_b() -> None:
+                time.sleep(0.06)
+                write_steps(
+                    cid_b,
+                    [
+                        {"type": "USER_INPUT", "content": "List my tabs in Chat B"},
+                        {
+                            "type": "PLANNER_RESPONSE",
+                            "tool_calls": [
+                                {
+                                    "name": "call_mcp_tool",
+                                    "args": {
+                                        "ServerName": "chrome-bridge_local_chrome",
+                                        "ToolName": "chrome_list_tabs",
+                                        "Arguments": {},
+                                    },
+                                }
+                            ],
+                        },
+                    ],
+                )
+
+            flusher = threading.Thread(target=delayed_flush_b, daemon=True)
+            flusher.start()
+            second_cid, second_title = client.detect_active_browser_caller(
+                "list_tabs",
+                {},
+                {"mcpCallId": "call-b-1", "mcpToolName": "chrome_list_tabs", "mcpToolArgs": {}},
+            )
+            flusher.join(timeout=1.0)
+            self.assertEqual(second_cid, cid_b)
+            self.assertEqual(second_title, "Chat-2222")
+
+            # 3. Contradictory URL arguments must fail closed (never match Chat C's open_tab for another URL)
+            write_steps(
+                cid_c,
+                [
+                    {"type": "USER_INPUT", "content": "Open site C"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "tool_calls": [
+                            {
+                                "name": "call_mcp_tool",
+                                "args": {
+                                    "ServerName": "chrome-bridge_local_chrome",
+                                    "ToolName": "chrome_open_tab",
+                                    "Arguments": {"url": "https://only-chat-c.example.com/"},
+                                },
+                            }
+                        ],
+                    },
+                ],
+            )
+            mismatch_cid, _ = client.detect_active_browser_caller(
+                "open_tab",
+                {"url": "https://different-site.example.org/"},
+                {
+                    "mcpCallId": "call-mismatch",
+                    "mcpToolName": "chrome_open_tab",
+                    "mcpToolArgs": {"url": "https://different-site.example.org/"},
+                },
+            )
+            self.assertEqual(mismatch_cid, "")
+
+            # 4. PreToolUse hook synchronous caller ticket + multi-chunk chrome_upload_file mcpCallId reuse
+            fake_home = os.path.join(tmp, "fake_home")
+            tickets_dir = os.path.join(fake_home, ".gemini", "chrome-bridge", "caller-tickets")
+            client._caller_tickets_dir = tickets_dir
+            env = dict(os.environ, HOME=fake_home, USERPROFILE=fake_home)
+            hook_input = {
+                "conversationId": cid_b,
+                "hookEventName": "PreToolUse",
+                "stepIdx": 42,
+                "toolCall": {
+                    "id": "toolu_up_1",
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "chrome-bridge_local_chrome",
+                        "ToolName": "chrome_upload_file",
+                        "Arguments": {"tabId": 55, "filePath": "/tmp/resume.docx"},
+                    },
+                },
+            }
+            proc = subprocess.run(
+                [sys.executable, HOOK_PATH],
+                input=json.dumps(hook_input),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(proc.returncode, 0)
+            self.assertEqual(json.loads(proc.stdout.strip()), {"decision": "allow"})
+
+            upload_meta = {
+                "mcpCallId": "mcp-upload-chunks-1",
+                "mcpToolName": "chrome_upload_file",
+                "mcpToolArgs": {"tabId": 55, "filePath": "/tmp/resume.docx"},
+            }
+            for chunk_idx in range(3):
+                up_cid, _ = client.detect_active_browser_caller(
+                    "eval",
+                    {"tabId": 55, "expression": f"stageChunk({chunk_idx})"},
+                    upload_meta,
+                )
+                self.assertEqual(up_cid, cid_b)
+
+            # 5. Ambiguous duplicate titles in find_conversation_by_title fail closed unless disambiguated by exclude_ids
+            client._discover_verified_hub = lambda: {"pid": 1, "httpPort": 9999, "csrfToken": "t"}
+            client._post_conversation_rpc = lambda _h, _m, _p: {
+                "conversations": [
+                    {
+                        "id": cid_a,
+                        "metadata": {"rootConversationId": cid_a},
+                        "annotations": {"title": "Work Main", "archived": False},
+                        "state": {},
+                    },
+                    {
+                        "id": cid_b,
+                        "metadata": {"rootConversationId": cid_b},
+                        "annotations": {"title": "Work Main", "archived": False},
+                        "state": {},
+                    },
+                ]
+            }
+            self.assertEqual(client.find_conversation_by_title("Work Main")["conversationId"], "")
+            self.assertEqual(
+                client.find_conversation_by_title("Work Main", [cid_a])["conversationId"],
+                cid_b,
+            )
+
     def test_send_prompt_prevalidates_before_rpc_and_steers_running_turn(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             client = nh.AntigravityHubClient(mock.MagicMock(), mock.MagicMock(), mock.MagicMock())

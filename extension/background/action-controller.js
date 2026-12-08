@@ -1205,7 +1205,19 @@ export class BrowserActionController {
       }
       return { value: res.result?.value };
     } catch (err) {
-      if (params.frameUrlIncludes || !isExtensionSubframeBlock(err)) throw err;
+      if (params.frameUrlIncludes) {
+        const msg = String(err?.message || err || "");
+        if (/No iframe matched URL substring/i.test(msg) || isExtensionSubframeBlock(err)) {
+          return await this._evalInMatchingSubframe(
+            tab.id,
+            String(params.frameUrlIncludes),
+            expression,
+            awaitPromise
+          );
+        }
+        throw err;
+      }
+      if (!isExtensionSubframeBlock(err)) throw err;
       const [execRes] = await chrome.scripting.executeScript({
         target: { tabId: tab.id, frameIds: [0] },
         world: "MAIN",
@@ -1593,6 +1605,7 @@ export class BrowserActionController {
     const tree = await this._debugger.send(tabId, "Page.getFrameTree", {});
     const matched = [];
     const visit = (node) => {
+      if (!node) return;
       if (node.frame?.url?.includes(urlSubstring)) {
         matched.push(node.frame);
       }
@@ -1600,7 +1613,7 @@ export class BrowserActionController {
         visit(child);
       }
     };
-    visit(tree.frameTree);
+    visit(tree?.frameTree);
     if (matched.length === 0) {
       throw new Error(`No iframe matched URL substring "${urlSubstring}"`);
     }
@@ -1611,6 +1624,33 @@ export class BrowserActionController {
       grantUniveralAccess: true,
     });
     return world.executionContextId;
+  }
+
+  async _evalInMatchingSubframe(tabId, urlSubstring, expression, awaitPromise) {
+    const frames = await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: () => location.href,
+    });
+    const subframes = (frames || []).filter(
+      (item) => typeof item?.result === "string" && item.result.includes(urlSubstring)
+    );
+    const matched = subframes.find((f) => f.frameId !== 0) || subframes[0];
+    if (!matched) {
+      throw new Error(`No iframe matched URL substring "${urlSubstring}"`);
+    }
+    this._urlPolicy.assertSubframeUrlAllowed(matched.result);
+    const [execRes] = await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [matched.frameId] },
+      world: "MAIN",
+      args: [expression, awaitPromise],
+      func: async (expr, waitPromise) => {
+        const indirectEval = globalThis.eval;
+        const out = indirectEval(expr);
+        return waitPromise ? await out : out;
+      },
+    });
+    this._scheduleHudIdle(tabId);
+    return { value: execRes?.result };
   }
 
   async _setHudActive(tabId, stepLabel) {

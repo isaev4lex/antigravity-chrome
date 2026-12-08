@@ -21,6 +21,7 @@ import {
   SchemaGuard,
   ScreenshotFileGuard,
   TOOL_DEFINITIONS,
+  UploadFileGuard,
   resolveDefaultSocketEndpoint,
 } from "../server/mcp-server.mjs";
 import {
@@ -533,7 +534,17 @@ async function runTests() {
       },
       scripting: {
         async executeScript(injection) {
+          if (injection?.target?.allFrames) {
+            return [
+              { frameId: 0, result: "https://www.axonius.com/company/careers" },
+              { frameId: 101, result: "https://job-boards.greenhouse.io/embed/job_app?for=axonius&token=7886132" },
+            ];
+          }
           const frameIds = injection?.target?.frameIds;
+          if (Array.isArray(frameIds) && frameIds[0] === 101) {
+            const res = await injection.func(...(injection.args || []));
+            return [{ frameId: 101, result: res }];
+          }
           assert.deepEqual(frameIds, [0], "executeScript must target frameIds:[0] when avoiding third-party extension subframes");
           return [{ frameId: 0, result: { url: "https://app.example.com/devices", title: "Dashboard", text: "Hello" } }];
         },
@@ -846,6 +857,18 @@ async function runTests() {
       controller.execute("press_key", { tabId: fleetRes.tabs[2].tabId, key: "Enter" }, { conversationId: CONV_A }),
       controller.execute("scroll", { tabId: fleetRes.tabs[3].tabId, deltaY: 500 }, { conversationId: CONV_A }),
     ]);
+
+    // Cross-origin OOPIF eval fallback when Page.getFrameTree omits isolated child renderer frames
+    const oopifEval = await controller.execute(
+      "eval",
+      {
+        tabId: 20,
+        frameUrlIncludes: "greenhouse.io/embed",
+        expression: "({ inOopif: true, sum: 20 + 22 })",
+      },
+      { conversationId: CONV_A }
+    );
+    assert.deepEqual(oopifEval.value, { inOopif: true, sum: 42 });
     assert.ok(sceneCalls.some((c) => c.tabId === fleetRes.tabs[0].tabId && c.type === "AG_SCENE_CLICK"));
     assert.ok(sceneCalls.some((c) => c.tabId === fleetRes.tabs[1].tabId && c.type === "AG_SCENE_TYPE"));
     assert.ok(sceneCalls.some((c) => c.tabId === fleetRes.tabs[2].tabId && c.type === "AG_SCENE_PRESS_KEY"));
@@ -904,6 +927,30 @@ async function runTests() {
     );
     await coldCoordinator.handleConversationDeleted("cccc1111-2222-3333-4444-555555555555");
     assert.equal(mockTabs.get(77).groupId, 777);
+
+    // Dead stored binding sharing a duplicate title ("Work Main") with a live group MUST NEVER steal the live group's conversationId
+    const CONV_DEAD_DUP = "eeee1111-0000-4444-8888-000000000001";
+    const CONV_LIVE_DUP = "ffff1111-0000-4444-8888-000000000002";
+    mockGroups.set(888, { id: 888, windowId: 1, title: "Work Main", color: "blue", collapsed: false });
+    mockTabs.set(88, { id: 88, windowId: 1, groupId: 888, index: 10, active: false, pinned: false, status: "complete", title: "Dashboard", url: "http://127.0.0.1:8080/", favIconUrl: "" });
+    storageState.ag_group_bindings_v3 = [
+      { groupId: 999111, windowId: 1, conversationId: CONV_DEAD_DUP, title: "Work Main", model: "", createdAt: 10 },
+      { groupId: 888, windowId: 1, conversationId: CONV_LIVE_DUP, title: "Work Main", model: "", createdAt: 20 },
+    ];
+    const dupSafeCoordinator = new TabGroupCoordinator({
+      settings: fakeSettings,
+      injector,
+      urlPolicy,
+      onChange: () => {},
+      onTabMembershipChanged: () => {},
+    });
+    await dupSafeCoordinator.reconcileAllTabs();
+    assert.equal(
+      dupSafeCoordinator.getBinding(888)?.conversationId,
+      CONV_LIVE_DUP,
+      "Closed group entry with duplicate title must never overwrite live group's conversationId"
+    );
+    assert.equal(await dupSafeCoordinator.getGroupIdForConversation(CONV_DEAD_DUP), null);
   }
 
   console.log("4. Testing McpStdioServer JSON-RPC 2.0 envelope & format parity...");
@@ -938,6 +985,314 @@ async function runTests() {
     });
     assert.equal(written.at(-1)?.result?.isError, true);
     assert.match(written.at(-1)?.result?.content?.[0]?.text || "", /does not match savePath/);
+
+    // Backward-compatible chrome_open_tabs fan-out when live extension Service Worker has not reloaded yet
+    written.length = 0;
+    const legacySrv = new McpStdioServer(
+      {
+        async invoke(action, args) {
+          if (action === "open_tabs") {
+            throw new Error("Unsupported browser action: open_tabs");
+          }
+          if (action === "open_tab") {
+            return { tabId: args.url.endsWith("1") ? 101 : 102, url: args.url };
+          }
+          return { ok: true };
+        },
+        close() {},
+      },
+      TOOL_DEFINITIONS
+    );
+    legacySrv._writeRpc = (msg) => written.push(msg);
+    await legacySrv._dispatchRpc({
+      jsonrpc: "2.0",
+      id: 105,
+      method: "tools/call",
+      params: {
+        name: "chrome_open_tabs",
+        arguments: { urls: ["https://jobs.example.com/1", "https://jobs.example.com/2"] },
+      },
+    });
+    const fallbackFleet = JSON.parse(written.at(-1)?.result?.content?.[0]?.text || "{}");
+    assert.equal(fallbackFleet.count, 2);
+    assert.deepEqual(
+      fallbackFleet.tabs.map((t) => t.tabId),
+      [101, 102]
+    );
+  }
+
+  console.log("5. Testing UploadFileGuard & chrome_upload_file (DOM, Shadow DOM, and Detached Picker Interception)...");
+  {
+    assert.equal(TOOL_DEFINITIONS.length, 26, "Expected 26 MCP tools including chrome_upload_file");
+    const uploadTmp = fs.mkdtempSync(path.join(os.tmpdir(), "ag-upload-test-"));
+    try {
+      const validDocx = path.join(uploadTmp, "Alex Resume Clean.docx");
+      const docxBytes = Buffer.from("PK\x03\x04mock-docx-payload-2026-11-24");
+      fs.writeFileSync(validDocx, docxBytes);
+
+      const dotEnv = path.join(uploadTmp, ".env");
+      fs.writeFileSync(dotEnv, "SECRET=1");
+
+      const dotDir = path.join(uploadTmp, ".git");
+      fs.mkdirSync(dotDir);
+      const gitCfg = path.join(dotDir, "config");
+      fs.writeFileSync(gitCfg, "[core]");
+
+      const badExe = path.join(uploadTmp, "payload.exe");
+      fs.writeFileSync(badExe, "MZ");
+
+      const badPem = path.join(uploadTmp, "private.pem");
+      fs.writeFileSync(badPem, "-----BEGIN PRIVATE KEY-----");
+
+      const emptyFile = path.join(uploadTmp, "empty.pdf");
+      fs.writeFileSync(emptyFile, "");
+
+      const heicFile = path.join(uploadTmp, "photo.heic");
+      fs.writeFileSync(heicFile, "ftypheic-mock");
+
+      expectThrows(
+        () => UploadFileGuard.readSafeForUpload(dotEnv, ScreenshotFileGuard.BLOCKED_ROOTS),
+        /dotfile|dot-directory/,
+        "Block .env upload"
+      );
+      expectThrows(
+        () => UploadFileGuard.readSafeForUpload(gitCfg, ScreenshotFileGuard.BLOCKED_ROOTS),
+        /dotfile|dot-directory/,
+        "Block .git/config upload"
+      );
+      expectThrows(
+        () =>
+          UploadFileGuard.readSafeForUpload(
+            path.join(os.homedir(), ".ssh", "id_ed25519"),
+            ScreenshotFileGuard.BLOCKED_ROOTS
+          ),
+        /protected directory|dot-directory/,
+        "Block ~/.ssh/id_ed25519 upload"
+      );
+      expectThrows(
+        () => UploadFileGuard.readSafeForUpload(badExe, ScreenshotFileGuard.BLOCKED_ROOTS),
+        /blocked executable/,
+        "Block .exe upload"
+      );
+      expectThrows(
+        () => UploadFileGuard.readSafeForUpload(badPem, ScreenshotFileGuard.BLOCKED_ROOTS),
+        /blocked executable or key/,
+        "Block .pem upload"
+      );
+      expectThrows(
+        () => UploadFileGuard.readSafeForUpload(emptyFile, ScreenshotFileGuard.BLOCKED_ROOTS),
+        /empty 0-byte/,
+        "Block 0-byte upload"
+      );
+
+      const symLinkDocx = path.join(uploadTmp, "symlink.docx");
+      let symCreated = false;
+      try {
+        fs.symlinkSync(validDocx, symLinkDocx);
+        symCreated = true;
+      } catch (err) {
+        if (process.platform !== "win32" || err.code !== "EPERM") throw err;
+      }
+      if (symCreated) {
+        expectThrows(
+          () => UploadFileGuard.readSafeForUpload(symLinkDocx, ScreenshotFileGuard.BLOCKED_ROOTS),
+          /symbolic link/,
+          "Block symlink upload"
+        );
+      }
+
+      const loadedDocx = UploadFileGuard.readSafeForUpload(validDocx, ScreenshotFileGuard.BLOCKED_ROOTS);
+      assert.equal(loadedDocx.fileName, "Alex Resume Clean.docx");
+      assert.equal(
+        loadedDocx.mimeType,
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+      );
+      assert.equal(loadedDocx.sizeBytes, docxBytes.length);
+
+      const loadedHeic = UploadFileGuard.readSafeForUpload(heicFile, ScreenshotFileGuard.BLOCKED_ROOTS);
+      assert.equal(loadedHeic.mimeType, "image/heic");
+
+      // Mock browser globals to test all 3 DOM upload modes (direct DOM, open Shadow DOM, detached click interception)
+      class MockInputElement {
+        constructor(type = "file", id = "", name = "") {
+          this.tagName = "INPUT";
+          this.type = type;
+          this.id = id;
+          this.name = name;
+          this.disabled = false;
+          this.files = null;
+          this.events = [];
+          this._listeners = new Map();
+          this._valueTracker = { resetCalled: false, setValue() { this.resetCalled = true; } };
+        }
+        click() {
+          throw new Error("OS native file picker MUST NEVER open!");
+        }
+        addEventListener(type, fn) {
+          this._listeners.set(type, fn);
+        }
+        dispatchEvent(ev) {
+          this.events.push(ev.type);
+          const fn = this._listeners.get(ev.type);
+          if (fn) fn(ev);
+          return true;
+        }
+      }
+
+      class MockDataTransfer {
+        constructor() {
+          const list = [];
+          this.files = list;
+          this.items = {
+            add(f) {
+              list.push(f);
+            },
+          };
+        }
+      }
+
+      const prevGlobals = {
+        window: globalThis.window,
+        document: globalThis.document,
+        HTMLInputElement: globalThis.HTMLInputElement,
+        DataTransfer: globalThis.DataTransfer,
+      };
+
+      try {
+        globalThis.HTMLInputElement = MockInputElement;
+        globalThis.DataTransfer = MockDataTransfer;
+
+        // Mode A: Direct <input type="file"> + open Shadow DOM <input type="file">
+        const shadowFileInput = new MockInputElement("file", "spl-dropzone-file-input-1", "resume");
+        const shadowHost = {
+          shadowRoot: {
+            querySelectorAll(sel) {
+              return sel === 'input[type="file"]' || sel === "#spl-dropzone-file-input-1"
+                ? [shadowFileInput]
+                : [];
+            },
+          },
+        };
+        globalThis.window = {};
+        globalThis.document = {
+          querySelectorAll(sel) {
+            if (sel === "*") return [shadowHost];
+            return [];
+          },
+        };
+
+        const shadowExpr = UploadFileGuard.buildApplyExpression({
+          inlineBase64: loadedDocx.base64Data,
+          fileName: loadedDocx.fileName,
+          mimeType: loadedDocx.mimeType,
+        });
+        const shadowRes = await (0, eval)(shadowExpr);
+        assert.equal(shadowRes.uploaded, true);
+        assert.equal(shadowRes.mode, "direct_input");
+        assert.equal(shadowRes.targetId, "spl-dropzone-file-input-1");
+        assert.equal(shadowFileInput.files.length, 1);
+        assert.equal(shadowFileInput.files[0].name, "Alex Resume Clean.docx");
+        assert.equal(shadowFileInput.files[0].size, docxBytes.length);
+        assert.equal(shadowFileInput._valueTracker.resetCalled, true);
+        assert.deepEqual(shadowFileInput.events, ["input", "change"]);
+
+        // Mode B: Detached <input type="file"> created inside "Upload resume" click handler (LinkedIn Easy Apply SDUI)
+        let detachedChangedFile = null;
+        const uploadResumeBtn = {
+          tagName: "BUTTON",
+          id: "li-upload-resume-btn",
+          innerText: "Upload resume",
+          getAttribute: () => "Upload resume button",
+          click() {
+            const detached = new MockInputElement("file", "detached-sdui-file", "file");
+            detached.addEventListener("change", () => {
+              detachedChangedFile = detached.files?.[0] || null;
+            });
+            detached.click();
+          },
+        };
+        const modalDialog = {
+          querySelectorAll(sel) {
+            if (sel === 'button, [role="button"], label, a') return [uploadResumeBtn];
+            return [];
+          },
+        };
+        globalThis.document = {
+          querySelectorAll(sel) {
+            if (sel === '[role="dialog"], [aria-modal="true"], dialog[open]') return [modalDialog];
+            return [];
+          },
+        };
+
+        const detachedExpr = UploadFileGuard.buildApplyExpression({
+          inlineBase64: loadedDocx.base64Data,
+          fileName: loadedDocx.fileName,
+          mimeType: loadedDocx.mimeType,
+        });
+        const detachedRes = await (0, eval)(detachedExpr);
+        assert.equal(detachedRes.uploaded, true);
+        assert.equal(detachedRes.mode, "intercepted_input_click");
+        assert.ok(detachedChangedFile, "Detached input change listener must receive uploaded file");
+        assert.equal(detachedChangedFile.name, "Alex Resume Clean.docx");
+        // Prototype click must be restored cleanly after upload
+        expectThrows(() => new MockInputElement("file").click(), /MUST NEVER open/, "Prototype click restored");
+
+        // Mode C: End-to-end McpStdioServer tools/call + multi-chunk staging over PersistentBridgeClient
+        const directPageInput = new MockInputElement("file", "greenhouse-resume", "resume");
+        globalThis.document = {
+          querySelectorAll(sel) {
+            if (sel === 'input[type="file"]') return [directPageInput];
+            return [];
+          },
+        };
+
+        const origChunkMax = UploadFileGuard.MAX_CHUNK_BASE64_CHARS;
+        UploadFileGuard.MAX_CHUNK_BASE64_CHARS = 12;
+        const evalCalls = [];
+        const rpcOut = [];
+        const uploadSrv = new McpStdioServer(
+          {
+            async invoke(action, args) {
+              assert.equal(action, "eval");
+              evalCalls.push(args);
+              const val = await (0, eval)(args.expression);
+              return { value: val };
+            },
+            close() {},
+          },
+          TOOL_DEFINITIONS
+        );
+        uploadSrv._writeRpc = (m) => rpcOut.push(m);
+
+        try {
+          await uploadSrv._dispatchRpc({
+            jsonrpc: "2.0",
+            id: 202,
+            method: "tools/call",
+            params: {
+              name: "chrome_upload_file",
+              arguments: { tabId: 20, filePath: validDocx },
+            },
+          });
+        } finally {
+          UploadFileGuard.MAX_CHUNK_BASE64_CHARS = origChunkMax;
+        }
+
+        assert.ok(evalCalls.length >= 3, "Chunked upload must stage multiple slices before final apply");
+        const parsedReply = JSON.parse(rpcOut.at(-1)?.result?.content?.[0]?.text || "{}");
+        assert.equal(parsedReply.uploaded, true);
+        assert.equal(parsedReply.targetId, "greenhouse-resume");
+        assert.equal(directPageInput.files[0].size, docxBytes.length);
+        assert.equal(globalThis.window.__agUploadStaging?.size ?? 0, 0, "Staging map must be emptied after apply");
+      } finally {
+        globalThis.window = prevGlobals.window;
+        globalThis.document = prevGlobals.document;
+        globalThis.HTMLInputElement = prevGlobals.HTMLInputElement;
+        globalThis.DataTransfer = prevGlobals.DataTransfer;
+      }
+    } finally {
+      fs.rmSync(uploadTmp, { recursive: true, force: true });
+    }
   }
 
   console.log("ALL_EXTENSION_AND_MCP_SECURITY_TESTS_PASSED");
