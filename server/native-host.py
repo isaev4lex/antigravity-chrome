@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Antigravity Chrome Native Messaging Host, Kernel-Verified Local IPC Broker,
-and Local Antigravity Conversation Bridge (v3.7.2).
+and Local Antigravity Conversation Bridge (v3.7.3).
 
 Security Architecture (OWASP Top 10 Hardened, macOS + Linux + Windows):
 - Zero TCP listeners: Binds an atomic 0600 AF_UNIX socket (macOS/Linux) or current-user-DACL Named Pipe (Windows).
@@ -79,7 +79,7 @@ from platform_security import (  # noqa: E402
 if IS_WINDOWS:
     import msvcrt
 
-BROKER_VERSION = "3.7.2"
+BROKER_VERSION = "3.7.3"
 MAX_SOCKET_LINE_BYTES = 16 * 1024 * 1024
 MAX_CHROME_FRAME_BYTES = 64 * 1024 * 1024
 MAX_HOST_TO_CHROME_BYTES = 980_000

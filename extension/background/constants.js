@@ -4,7 +4,7 @@
  * @license Apache-2.0
  */
 
-export const EXTENSION_VERSION = "3.7.2";
+export const EXTENSION_VERSION = "3.7.3";
 export const NATIVE_HOST_ID = "com.local.chromebridge";
 export const KEEPALIVE_ALARM_NAME = "ag_native_keepalive";
 

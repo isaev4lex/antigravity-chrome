@@ -542,6 +542,134 @@
      * @param {Element | null} el
      * @returns {HTMLElement | null}
      */
+    /**
+     * Extracts current input/select/combobox value, displayed custom combobox value (e.g. "+972"),
+     * required marker, and validation error state (`aria-invalid` / linked error message) for snapshots.
+     * @param {Element} el
+     * @param {string} role
+     * @param {string} accessibleName
+     * @returns {string}
+     */
+    static formatFormControlState(el, role, accessibleName) {
+      const isFormRole =
+        role === "textbox" ||
+        role === "searchbox" ||
+        role === "combobox" ||
+        role === "spinbutton";
+      const isNativeField =
+        el instanceof HTMLInputElement ||
+        el instanceof HTMLTextAreaElement ||
+        el instanceof HTMLSelectElement;
+      if (!isFormRole && !isNativeField) return "";
+
+      let out = "";
+      const sensitive = ElementSemantics.isSensitive(el);
+      const esc = (s) => String(s).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+
+      if (sensitive) {
+        if ("value" in el && typeof el.value === "string" && el.value.length > 0) {
+          out += ' value="[redacted]"';
+        }
+      } else if (el instanceof HTMLSelectElement) {
+        const selText = el.selectedOptions?.[0]?.text || el.value || "";
+        const compactSel = TextNormalizer.compact(selText, 80);
+        if (compactSel) out += ` value="${esc(compactSel)}"`;
+      } else if (
+        (el instanceof HTMLInputElement &&
+          !NON_TEXT_INPUT_TYPES.has((el.type || "text").toLowerCase())) ||
+        el instanceof HTMLTextAreaElement
+      ) {
+        const rawVal = typeof el.value === "string" ? el.value : "";
+        if (rawVal.length > 0) {
+          out += ` value="${esc(TextNormalizer.compact(rawVal, 90))}"`;
+        } else if (role === "combobox" || el.hasAttribute("aria-autocomplete")) {
+          const disp = ElementSemantics._extractComboboxDisplayValue(el, accessibleName);
+          if (disp) out += ` display="${esc(disp)}"`;
+        } else {
+          const ph = TextNormalizer.compact(el.getAttribute("placeholder") || "", 60);
+          if (ph && ph.toLowerCase() !== (accessibleName || "").toLowerCase()) {
+            out += ` placeholder="${esc(ph)}"`;
+          }
+        }
+      } else if (role === "combobox" && !(el instanceof HTMLInputElement)) {
+        const ownDisp = TextNormalizer.compact(el.textContent || "", 60);
+        if (ownDisp && ownDisp !== accessibleName) {
+          out += ` display="${esc(ownDisp)}"`;
+        }
+      }
+
+      if (
+        ("required" in el && el.required === true) ||
+        el.getAttribute("aria-required") === "true"
+      ) {
+        out += " (required)";
+      }
+
+      const ariaInvalid = el.getAttribute("aria-invalid");
+      const isInvalid = ariaInvalid === "true" || ariaInvalid === "grammar" || ariaInvalid === "spelling";
+      const errMsg = ElementSemantics._extractLinkedErrorMessage(el, isInvalid);
+      if (isInvalid || errMsg) {
+        out += " (invalid)";
+        if (errMsg) out += ` error="${esc(errMsg)}"`;
+      }
+      return out;
+    }
+
+    static _extractComboboxDisplayValue(el, accessibleName) {
+      const searchRoot = el instanceof HTMLInputElement ? el.parentElement : el;
+      if (!searchRoot) return "";
+      const ctrl =
+        searchRoot.closest?.(
+          '[class*="control"], [class*="select"], [class*="Select"], [class*="combobox"], [class*="dropdown"], [role="combobox"]'
+        ) ||
+        el.parentElement?.parentElement ||
+        el.parentElement;
+      if (!ctrl || !(ctrl instanceof HTMLElement)) return "";
+      const singleVal = ctrl.querySelector?.(
+        '[class*="single-value"], [class*="singleValue"], [class*="selected-value"], [class*="selectedValue"]'
+      );
+      const rawSource =
+        singleVal instanceof HTMLElement
+          ? singleVal.innerText || singleVal.textContent || ""
+          : ctrl.innerText || ctrl.textContent || "";
+      const txt = TextNormalizer.compact(rawSource, 60);
+      if (!txt || txt === accessibleName) return "";
+      if (accessibleName && txt.startsWith(accessibleName)) {
+        return TextNormalizer.compact(txt.slice(accessibleName.length), 50);
+      }
+      return txt.length <= 50 ? txt : "";
+    }
+
+    static _extractLinkedErrorMessage(el, isInvalid) {
+      const ids = `${el.getAttribute("aria-errormessage") || ""} ${
+        isInvalid ? el.getAttribute("aria-describedby") || "" : ""
+      }`
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean);
+      const rootNode =
+        el.getRootNode() instanceof ShadowRoot ? /** @type {ShadowRoot} */ (el.getRootNode()) : document;
+      for (const id of ids) {
+        const node = rootNode.getElementById?.(id) || document.getElementById(id);
+        if (node && ElementSemantics.isVisible(node)) {
+          const msg = TextNormalizer.compact(node.textContent || "", 80);
+          if (msg) return msg;
+        }
+      }
+      return "";
+    }
+
+    static isComboboxElement(el) {
+      if (!el || !(el instanceof Element)) return false;
+      const role = ElementSemantics.computeRole(el);
+      return (
+        role === "combobox" ||
+        el.hasAttribute("aria-autocomplete") ||
+        el.hasAttribute("aria-expanded") ||
+        Boolean(el.getAttribute("aria-controls") || el.closest?.('[role="combobox"]'))
+      );
+    }
+
     static findEditableTarget(el) {
       if (!el) return null;
       if (ElementSemantics.isEditableTextControl(el)) {
@@ -648,6 +776,9 @@
       if (el.disabled || el.getAttribute("aria-disabled") === "true") row += " (disabled)";
       if (el.checked === true || el.getAttribute("aria-checked") === "true") row += " (checked)";
       if (el.getAttribute("aria-expanded") === "true") row += " (expanded)";
+
+      const stateSuffix = ElementSemantics.formatFormControlState(el, role, name);
+      if (stateSuffix) row += stateSuffix;
       return row;
     }
 
@@ -988,8 +1119,11 @@
 
     selectOption(params = {}) {
       const el = this.resolveTargetElement(params);
+      if (!el) {
+        throw new Error("Select target element not found");
+      }
       if (!(el instanceof HTMLSelectElement)) {
-        throw new Error("Target element is not a native <select> element");
+        return this._selectCustomComboboxOption(el, params);
       }
 
       const opts = [...el.options];
@@ -1021,6 +1155,80 @@
         selectedValue: chosen.value,
         selectedLabel: TextNormalizer.compact(chosen.text, 90),
         selectedIndex: chosen.index,
+      };
+    }
+
+    _selectCustomComboboxOption(el, params = {}) {
+      if (el.getAttribute("aria-expanded") !== "true") {
+        const trigger = el.closest?.('[class*="control"], [role="combobox"]') || el;
+        const r = ElementSemantics.getEffectiveRect(trigger);
+        this.domClick({
+          ref: this._registry.intern(trigger),
+          x: Math.round(r.left + r.width / 2),
+          y: Math.round(r.top + r.height / 2),
+        });
+      }
+
+      const controlsId =
+        el.getAttribute("aria-controls") ||
+        el.getAttribute("aria-owns") ||
+        el.querySelector?.("[aria-controls]")?.getAttribute("aria-controls") ||
+        "";
+      const scope = controlsId ? document.getElementById(controlsId) : null;
+      const rawOptions = ElementSemantics.querySelectorAllDeep(
+        '[role="option"]:not([aria-disabled="true"])',
+        scope || document
+      ).filter((node) => ElementSemantics.isVisible(node));
+
+      if (rawOptions.length === 0) {
+        throw new Error(
+          "No visible [role='option'] items found after clicking combobox. Click the combobox first or type a filter with pressEnter=false, wait for [role='option'], then click the option."
+        );
+      }
+
+      let chosen = null;
+      let chosenIdx = -1;
+      if (typeof params.optionIndex === "number") {
+        chosen = rawOptions[params.optionIndex] || null;
+        chosenIdx = chosen ? params.optionIndex : -1;
+      } else {
+        const needle = String(params.label ?? params.value ?? "").trim().toLowerCase();
+        if (!needle) {
+          throw new Error("chrome_select_option requires label, value, or optionIndex");
+        }
+        chosenIdx = rawOptions.findIndex((o) => {
+          const dv = (o.getAttribute("data-value") || "").trim().toLowerCase();
+          const tx = TextNormalizer.compact(o.textContent || "", 120).toLowerCase();
+          return dv === needle || tx === needle;
+        });
+        if (chosenIdx === -1) {
+          chosenIdx = rawOptions.findIndex((o) =>
+            TextNormalizer.compact(o.textContent || "", 120).toLowerCase().includes(needle)
+          );
+        }
+        chosen = chosenIdx >= 0 ? rawOptions[chosenIdx] : null;
+      }
+
+      if (!chosen) {
+        const preview = rawOptions
+          .slice(0, 8)
+          .map((o) => TextNormalizer.compact(o.textContent || "", 50))
+          .join(" | ");
+        throw new Error(`Combobox option not found. Visible options sample: ${preview}`);
+      }
+
+      const optRect = ElementSemantics.getEffectiveRect(chosen);
+      this.domClick({
+        ref: this._registry.intern(chosen),
+        x: Math.round(optRect.left + optRect.width / 2),
+        y: Math.round(optRect.top + optRect.height / 2),
+      });
+      const label = TextNormalizer.compact(chosen.textContent || "", 90);
+      return {
+        selectedValue: chosen.getAttribute("data-value") || label,
+        selectedLabel: label,
+        selectedIndex: chosenIdx,
+        customCombobox: true,
       };
     }
 
@@ -1257,6 +1465,20 @@
         const resolved = this.resolveTargetElement(params);
         const editable = ElementSemantics.findEditableTarget(resolved) || resolved;
         if (editable instanceof HTMLElement) {
+          if (
+            ElementSemantics.isComboboxElement(editable) &&
+            editable.getAttribute("aria-expanded") !== "true"
+          ) {
+            const trigger = editable.closest?.('[class*="control"], [role="combobox"]') || editable;
+            const r = ElementSemantics.getEffectiveRect(trigger);
+            try {
+              this.domClick({
+                ref: this._registry.intern(trigger),
+                x: Math.round(r.left + r.width / 2),
+                y: Math.round(r.top + r.height / 2),
+              });
+            } catch {}
+          }
           try {
             editable.focus({ preventScroll: true });
           } catch {}
@@ -1437,6 +1659,17 @@
             role === "switch"
           ) {
             target.click();
+          } else if (ElementSemantics.isComboboxElement(target)) {
+            const activeDescId = target.getAttribute("aria-activedescendant");
+            const activeOpt = activeDescId ? document.getElementById(activeDescId) : null;
+            if (activeOpt && ElementSemantics.isVisible(activeOpt)) {
+              const r = ElementSemantics.getEffectiveRect(activeOpt);
+              this.domClick({
+                ref: this._registry.intern(activeOpt),
+                x: Math.round(r.left + r.width / 2),
+                y: Math.round(r.top + r.height / 2),
+              });
+            }
           } else if (target instanceof HTMLInputElement && target.form) {
             if (typeof target.form.requestSubmit === "function") {
               target.form.requestSubmit();

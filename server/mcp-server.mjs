@@ -22,7 +22,7 @@ import path from "node:path";
 import url from "node:url";
 import { UploadFileGuard } from "./upload-file-guard.mjs";
 
-const SERVER_VERSION = "3.7.2";
+const SERVER_VERSION = "3.7.3";
 const RUNTIME_DIR = path.join(os.homedir(), ".gemini", "chrome-bridge");
 
 function resolveDefaultSocketEndpoint(homeDir = os.homedir(), platform = process.platform) {
@@ -657,7 +657,7 @@ const TOOL_DEFINITIONS = [
     action: "read_page",
     untrustedPageData: true,
     description:
-      "Read the semantic accessibility and interactive DOM tree (pierces open Shadow DOM, assigns [ref_N] handles, auto-redacts sensitive inputs, triggers zero debugger bar).",
+      "Read the semantic accessibility and interactive DOM tree (pierces open Shadow DOM, assigns [ref_N] handles, surfaces live input values, combobox display values, required/invalid ARIA validation state, auto-redacts sensitive inputs, triggers zero debugger bar).",
     inputSchema: {
       type: "object",
       properties: {
@@ -819,7 +819,7 @@ const TOOL_DEFINITIONS = [
     name: "chrome_select_option",
     action: "select_option",
     description:
-      "Select an option in a native HTML <select> element by value, visible label, or optionIndex (dispatches bubbling input & change events, zero debugger bar).",
+      "Select an option in a native HTML <select> OR custom ARIA [role='combobox'] dropdown by value, visible label, or optionIndex (opens custom combobox listbox and clicks matching [role='option'], or dispatches bubbling input & change events on <select>; zero debugger bar).",
     inputSchema: {
       type: "object",
       properties: {
