@@ -82,24 +82,71 @@ def _ensure_safe_private_dir(path: str) -> bool:
         return False
 
 
-def _decode_dict(raw: Any) -> dict[str, Any]:
+STRING_ARG_KEYS: frozenset[str] = frozenset(
+    {
+        "ServerName",
+        "ToolName",
+        "button",
+        "expression",
+        "filePath",
+        "filter",
+        "format",
+        "frameUrlIncludes",
+        "fromRef",
+        "fromSelector",
+        "key",
+        "label",
+        "level",
+        "method",
+        "mode",
+        "promptText",
+        "query",
+        "ref",
+        "rootRef",
+        "savePath",
+        "selector",
+        "state",
+        "text",
+        "toRef",
+        "toSelector",
+        "triggerSelector",
+        "triggerText",
+        "url",
+        "urlFilter",
+        "urlIncludes",
+        "value",
+    }
+)
+
+
+def _decode_dict(raw: Any, *, nested_parsed: bool = False) -> dict[str, Any]:
     if isinstance(raw, str):
         try:
             parsed = json.loads(raw)
-            raw = parsed if isinstance(parsed, dict) else {}
+            if isinstance(parsed, dict):
+                return _decode_dict(parsed, nested_parsed=True)
+            return {}
         except Exception:
             return {}
     if not isinstance(raw, dict):
         return {}
+    if nested_parsed:
+        return dict(raw)
     out: dict[str, Any] = {}
     for key, val in raw.items():
         if isinstance(val, str):
             stripped = val.strip()
-            if stripped and (
-                stripped[0] in ('"', "{", "[")
-                or stripped in ("true", "false", "null")
-                or stripped.lstrip("-").isdigit()
-            ):
+            is_quoted_json_str = len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"'
+            can_parse = is_quoted_json_str or (
+                key not in STRING_ARG_KEYS
+                and bool(stripped)
+                and (
+                    stripped[0] in ("{", "[")
+                    or stripped in ("true", "false", "null")
+                    or stripped.lstrip("-").isdigit()
+                )
+            )
+            if can_parse:
                 try:
                     out[key] = json.loads(stripped)
                     continue
@@ -131,7 +178,7 @@ def _extract_chrome_pre_tool_call(
         target_tool = str(raw_args.get("ToolName") or "").strip()
         if not target_tool.startswith("chrome_"):
             return None
-        return (target_tool, _decode_dict(raw_args.get("Arguments")), call_id)
+        return (target_tool, _decode_dict(raw_args.get("Arguments"), nested_parsed=isinstance(raw_args.get("Arguments"), dict)), call_id)
 
     if "chrome_" in raw_name:
         target_tool = raw_name[raw_name.find("chrome_") :]

@@ -1152,6 +1152,79 @@ class ServerSecurityTests(unittest.TestCase):
                 self.assertTrue(os.path.isfile(p))
                 self.assertGreater(os.path.getsize(p), 32)
 
+    def test_numeric_string_tool_args_preserve_caller_attribution(self) -> None:
+        hook_path = os.path.join(REPO_ROOT, "server", "pre-invocation-hook.py")
+        spec = importlib.util.spec_from_file_location("pre_inv_hook_mod", hook_path)
+        assert spec and spec.loader
+        hook_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hook_mod)
+
+        mcp_payload = {
+            "toolCall": {
+                "id": "tc_phone_1",
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": '"chrome-bridge_local_chrome"',
+                    "ToolName": '"chrome_type"',
+                    "Arguments": '{"clear":true,"ref":"ref_10","tabId":20757530,"text":"555123456"}',
+                },
+            }
+        }
+        extracted = hook_mod._extract_chrome_pre_tool_call(mcp_payload)
+        self.assertIsNotNone(extracted)
+        assert extracted is not None
+        tool_name, tool_args, call_id = extracted
+        self.assertEqual(tool_name, "chrome_type")
+        self.assertEqual(call_id, "tc_phone_1")
+        self.assertIsInstance(tool_args["text"], str)
+        self.assertEqual(tool_args["text"], "555123456")
+        self.assertEqual(tool_args["tabId"], 20757530)
+
+        direct_payload = {
+            "toolCall": {
+                "id": "tc_phone_2",
+                "name": "mcp_chrome-bridge_local_chrome_chrome_type",
+                "args": {
+                    "tabId": "20757533",
+                    "ref": '"ref_9"',
+                    "clear": "true",
+                    "text": '"555123456"',
+                },
+            }
+        }
+        extracted_direct = hook_mod._extract_chrome_pre_tool_call(direct_payload)
+        self.assertIsNotNone(extracted_direct)
+        assert extracted_direct is not None
+        self.assertIsInstance(extracted_direct[1]["text"], str)
+        self.assertEqual(extracted_direct[1]["text"], "555123456")
+        self.assertEqual(extracted_direct[1]["tabId"], 20757533)
+
+        planner_step = {
+            "type": "PLANNER_RESPONSE",
+            "tool_calls": [
+                {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": '"chrome-bridge_local_chrome"',
+                        "ToolName": '"chrome_type"',
+                        "Arguments": '{"clear":true,"ref":"ref_10","tabId":20757530,"text":"555123456"}',
+                    },
+                }
+            ],
+        }
+        parsed_calls = nh.AntigravityHubClient._extract_chrome_tool_calls(planner_step)
+        self.assertEqual(len(parsed_calls), 1)
+        self.assertIsInstance(parsed_calls[0][1]["text"], str)
+        self.assertEqual(parsed_calls[0][1]["text"], "555123456")
+
+        matched, bonus = nh.AntigravityHubClient._tool_args_match(
+            {"tabId": 20757530, "ref": "ref_10", "clear": True, "text": "555123456"},
+            parsed_calls[0][1],
+            exact_keys=True,
+        )
+        self.assertTrue(matched)
+        self.assertGreater(bonus, 1000)
+
     def test_live_ipc_listener_and_kernel_peer_credentials(self) -> None:
         import shutil
         import threading

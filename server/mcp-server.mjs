@@ -22,7 +22,7 @@ import path from "node:path";
 import url from "node:url";
 import { UploadFileGuard } from "./upload-file-guard.mjs";
 
-const SERVER_VERSION = "3.7.3";
+const SERVER_VERSION = "3.7.4";
 const RUNTIME_DIR = path.join(os.homedir(), ".gemini", "chrome-bridge");
 
 function resolveDefaultSocketEndpoint(homeDir = os.homedir(), platform = process.platform) {
@@ -375,17 +375,27 @@ class PersistentBridgeClient {
       return this._connectingPromise;
     }
 
-    this._connectingPromise = new Promise((resolve, reject) => {
+    this._connectingPromise = (async () => {
       const isWinNamedPipe = this._socketPath.startsWith("\\\\.\\pipe\\");
       if (!isWinNamedPipe && !fs.existsSync(this._socketPath)) {
-        this._connectingPromise = null;
-        reject(
-          new Error(
-            `Antigravity Chrome socket not found (${this._socketPath}). Ensure Google Chrome is open with the Antigravity extension enabled.`
-          )
-        );
-        return;
+        const lockSibling = path.join(path.dirname(this._socketPath), "bridge.lock");
+        if (fs.existsSync(lockSibling)) {
+          const waitUntil = Date.now() + 2500;
+          while (!fs.existsSync(this._socketPath) && Date.now() < waitUntil) {
+            await new Promise((r) => setTimeout(r, 150));
+          }
+        }
       }
+      return await new Promise((resolve, reject) => {
+        if (!isWinNamedPipe && !fs.existsSync(this._socketPath)) {
+          this._connectingPromise = null;
+          reject(
+            new Error(
+              `Antigravity Chrome socket not found (${this._socketPath}). Ensure Google Chrome is open with the Antigravity extension enabled.`
+            )
+          );
+          return;
+        }
 
       let token;
       try {
@@ -496,6 +506,7 @@ class PersistentBridgeClient {
         }
       });
     });
+    })();
 
     return this._connectingPromise;
   }
@@ -819,7 +830,7 @@ const TOOL_DEFINITIONS = [
     name: "chrome_select_option",
     action: "select_option",
     description:
-      "Select an option in a native HTML <select> OR custom ARIA [role='combobox'] dropdown by value, visible label, or optionIndex (opens custom combobox listbox and clicks matching [role='option'], or dispatches bubbling input & change events on <select>; zero debugger bar).",
+      "Select an option in a native HTML <select> OR custom ARIA [role='combobox'] dropdown in ONE step by value, visible label, or optionIndex (auto-opens custom comboboxes, types filter text without pressing Enter when async/searchable options require filtering, waits for [role='option'], and clicks the matching option; zero debugger bar).",
     inputSchema: {
       type: "object",
       properties: {

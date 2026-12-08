@@ -984,7 +984,8 @@
       if (params.selector) {
         const matches = ElementSemantics.querySelectorAllDeep(String(params.selector));
         const idx = Math.max(0, Number(params.index) || 0);
-        const el = matches[idx] || null;
+        const visibleMatches = matches.filter((m) => ElementSemantics.isVisible(m));
+        const el = visibleMatches[idx] || matches[idx] || null;
         if (!el) {
           throw new Error(
             `Selector "${params.selector}" did not match at index ${idx} (found ${matches.length})`
@@ -1117,13 +1118,13 @@
       };
     }
 
-    selectOption(params = {}) {
+    async selectOption(params = {}) {
       const el = this.resolveTargetElement(params);
       if (!el) {
         throw new Error("Select target element not found");
       }
       if (!(el instanceof HTMLSelectElement)) {
-        return this._selectCustomComboboxOption(el, params);
+        return await this._selectCustomComboboxOption(el, params);
       }
 
       const opts = [...el.options];
@@ -1158,7 +1159,97 @@
       };
     }
 
-    _selectCustomComboboxOption(el, params = {}) {
+    _listVisibleComboboxOptions(el) {
+      const controlsId =
+        el.getAttribute("aria-controls") ||
+        el.getAttribute("aria-owns") ||
+        el.querySelector?.("[aria-controls]")?.getAttribute("aria-controls") ||
+        "";
+      const scope = controlsId ? document.getElementById(controlsId) : null;
+      return ElementSemantics.querySelectorAllDeep(
+        '[role="option"]:not([aria-disabled="true"])',
+        scope || document
+      ).filter((node) => {
+        if (!ElementSemantics.isVisible(node)) return false;
+        const txt = TextNormalizer.compact(node.textContent || "", 80);
+        return !/^(loading|searching)\.{0,3}$/i.test(txt);
+      });
+    }
+
+    _matchComboboxOption(rawOptions, needle) {
+      const clean = needle.trim().toLowerCase();
+      if (!clean) return -1;
+      const exactIdx = rawOptions.findIndex((o) => {
+        const dv = (o.getAttribute("data-value") || "").trim().toLowerCase();
+        const tx = TextNormalizer.compact(o.textContent || "", 120).toLowerCase();
+        return dv === clean || tx === clean;
+      });
+      if (exactIdx >= 0) return exactIdx;
+
+      const subIdx = rawOptions.findIndex((o) =>
+        TextNormalizer.compact(o.textContent || "", 120).toLowerCase().includes(clean)
+      );
+      if (subIdx >= 0) return subIdx;
+
+      const compactNeedle = clean.replace(/[^a-z0-9+\u0080-\uffff]/g, "");
+      if (compactNeedle.length >= 3) {
+        return rawOptions.findIndex((o) =>
+          TextNormalizer.compact(o.textContent || "", 120)
+            .toLowerCase()
+            .replace(/[^a-z0-9+\u0080-\uffff]/g, "")
+            .includes(compactNeedle)
+        );
+      }
+      return -1;
+    }
+
+    async _waitForComboboxOptions(el, timeoutMs, predicate = null) {
+      const deadline = Date.now() + timeoutMs;
+      while (true) {
+        const opts = this._listVisibleComboboxOptions(el);
+        if (opts.length > 0 && (!predicate || predicate(opts))) {
+          return opts;
+        }
+        if (Date.now() >= deadline) return opts;
+        await new Promise((r) => setTimeout(r, 45));
+      }
+    }
+
+    async _filterComboboxAndPick(el, rawQuery) {
+      const editable =
+        ElementSemantics.findEditableTarget(el) ||
+        (el instanceof HTMLInputElement ? el : el.querySelector?.("input"));
+      if (!(editable instanceof HTMLElement)) {
+        return { options: this._listVisibleComboboxOptions(el), chosenIdx: -1 };
+      }
+
+      const tryQuery = async (queryText, matchNeedle) => {
+        this.domType({
+          ref: this._registry.intern(editable),
+          text: queryText,
+          clear: true,
+          pressEnter: false,
+        });
+        const opts = await this._waitForComboboxOptions(
+          el,
+          950,
+          (list) => this._matchComboboxOption(list, matchNeedle) >= 0
+        );
+        return { options: opts, chosenIdx: this._matchComboboxOption(opts, matchNeedle) };
+      };
+
+      const fullAttempt = await tryQuery(rawQuery, rawQuery);
+      if (fullAttempt.chosenIdx >= 0) return fullAttempt;
+
+      const firstWord = (rawQuery.trim().split(/[\s,/-]+/)[0] || "").trim();
+      const stem = firstWord.length >= 3 ? firstWord : rawQuery.trim().slice(0, 6);
+      if (stem && stem.toLowerCase() !== rawQuery.trim().toLowerCase()) {
+        return await tryQuery(stem, stem);
+      }
+      return fullAttempt;
+    }
+
+    async _selectCustomComboboxOption(el, params = {}) {
       if (el.getAttribute("aria-expanded") !== "true") {
         const trigger = el.closest?.('[class*="control"], [role="combobox"]') || el;
         const r = ElementSemantics.getEffectiveRect(trigger);
@@ -1169,47 +1260,33 @@
         });
       }
 
-      const controlsId =
-        el.getAttribute("aria-controls") ||
-        el.getAttribute("aria-owns") ||
-        el.querySelector?.("[aria-controls]")?.getAttribute("aria-controls") ||
-        "";
-      const scope = controlsId ? document.getElementById(controlsId) : null;
-      const rawOptions = ElementSemantics.querySelectorAllDeep(
-        '[role="option"]:not([aria-disabled="true"])',
-        scope || document
-      ).filter((node) => ElementSemantics.isVisible(node));
-
-      if (rawOptions.length === 0) {
-        throw new Error(
-          "No visible [role='option'] items found after clicking combobox. Click the combobox first or type a filter with pressEnter=false, wait for [role='option'], then click the option."
-        );
-      }
-
+      let rawOptions = await this._waitForComboboxOptions(el, 320);
       let chosen = null;
       let chosenIdx = -1;
+
       if (typeof params.optionIndex === "number") {
         chosen = rawOptions[params.optionIndex] || null;
         chosenIdx = chosen ? params.optionIndex : -1;
       } else {
-        const needle = String(params.label ?? params.value ?? "").trim().toLowerCase();
-        if (!needle) {
+        const rawQuery = String(params.label ?? params.value ?? "").trim();
+        if (!rawQuery) {
           throw new Error("chrome_select_option requires label, value, or optionIndex");
         }
-        chosenIdx = rawOptions.findIndex((o) => {
-          const dv = (o.getAttribute("data-value") || "").trim().toLowerCase();
-          const tx = TextNormalizer.compact(o.textContent || "", 120).toLowerCase();
-          return dv === needle || tx === needle;
-        });
+        chosenIdx = this._matchComboboxOption(rawOptions, rawQuery);
         if (chosenIdx === -1) {
-          chosenIdx = rawOptions.findIndex((o) =>
-            TextNormalizer.compact(o.textContent || "", 120).toLowerCase().includes(needle)
-          );
+          const filtered = await this._filterComboboxAndPick(el, rawQuery);
+          rawOptions = filtered.options;
+          chosenIdx = filtered.chosenIdx;
         }
         chosen = chosenIdx >= 0 ? rawOptions[chosenIdx] : null;
       }
 
       if (!chosen) {
+        if (rawOptions.length === 0) {
+          throw new Error(
+            "No visible [role='option'] items found after clicking/filtering combobox."
+          );
+        }
         const preview = rawOptions
           .slice(0, 8)
           .map((o) => TextNormalizer.compact(o.textContent || "", 50))
@@ -1989,12 +2066,11 @@
         return false;
 
       case "AG_SCENE_SELECT_OPTION":
-        try {
-          sendResponse({ ok: true, result: engine.selectOption(msg.params || {}) });
-        } catch (err) {
-          sendResponse({ ok: false, error: String(err?.message || err) });
-        }
-        return false;
+        engine
+          .selectOption(msg.params || {})
+          .then((result) => sendResponse({ ok: true, result }))
+          .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
+        return true;
 
       case "AG_SCENE_SCROLL":
         try {

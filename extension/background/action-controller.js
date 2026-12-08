@@ -1792,6 +1792,8 @@ export class BrowserActionController {
       let done = false;
       let sawNavigationEvent = !waitForNavStart;
       let navGraceTimer = null;
+      let domReadyProbe = null;
+      const startedMs = Date.now();
 
       const finish = async () => {
         if (done) return;
@@ -1799,6 +1801,7 @@ export class BrowserActionController {
         chrome.tabs.onUpdated.removeListener(onUpdated);
         clearTimeout(timer);
         if (navGraceTimer) clearTimeout(navGraceTimer);
+        if (domReadyProbe) clearInterval(domReadyProbe);
         try {
           resolve(BrowserActionController.serializeTab(await chrome.tabs.get(tabId)));
         } catch {
@@ -1818,6 +1821,34 @@ export class BrowserActionController {
 
       chrome.tabs.onUpdated.addListener(onUpdated);
       const timer = setTimeout(finish, timeoutMs);
+
+      if (timeoutMs >= 2200 && chrome.scripting?.executeScript) {
+        domReadyProbe = setInterval(async () => {
+          if (done || !sawNavigationEvent || Date.now() - startedMs < 1800) return;
+          try {
+            const live = await chrome.tabs.get(tabId);
+            if (!live || live.status === "complete") {
+              finish();
+              return;
+            }
+            if (!/^https?:\/\//i.test(String(live.url || ""))) return;
+            const [probe] = await chrome.scripting.executeScript({
+              target: { tabId, frameIds: [0] },
+              func: () => ({
+                readyState: document.readyState,
+                hasBody: Boolean(document.body && document.body.childElementCount > 0),
+              }),
+            });
+            const rs = probe?.result?.readyState;
+            if (
+              rs === "complete" ||
+              (rs === "interactive" && probe?.result?.hasBody && Date.now() - startedMs >= 3200)
+            ) {
+              finish();
+            }
+          } catch {}
+        }, 850);
+      }
 
       if (waitForNavStart) {
         navGraceTimer = setTimeout(() => {

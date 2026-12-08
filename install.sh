@@ -181,7 +181,7 @@ mcp_cfg = {
             "command": node_bin,
             "args": ["${PLUGIN_ROOT}/server/mcp-server.mjs"],
             "env": {
-                "AG_CHROME_BRIDGE_VERSION": "3.7.3",
+                "AG_CHROME_BRIDGE_VERSION": "3.7.4",
                 "NODE_OPTIONS": "",
             },
         }
@@ -308,7 +308,7 @@ for hf in sorted(glob.glob(os.path.join(daemon_dir, "hub_*.json")), key=os.path.
         if 1024 <= port <= 65535 and csrf:
             req = urllib.request.Request(
                 f"http://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/RefreshMcpServers",
-                data=b'{"serverName":"chrome-bridge_local_chrome"}',
+                data=b"{}",
                 headers={
                     "Content-Type": "application/json",
                     "Connect-Protocol-Version": "1",
@@ -323,6 +323,6 @@ for hf in sorted(glob.glob(os.path.join(daemon_dir, "hub_*.json")), key=os.path.
         continue
 PY
 
-echo "Installed Antigravity for Chrome v3.7.3 at: ${PLUGIN_DIR}"
+echo "Installed Antigravity for Chrome v3.7.4 at: ${PLUGIN_DIR}"
 echo "Load unpacked extension in chrome://extensions from:"
 echo "  ${PLUGIN_DIR}/extension"

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Antigravity Chrome Native Messaging Host, Kernel-Verified Local IPC Broker,
-and Local Antigravity Conversation Bridge (v3.7.3).
+and Local Antigravity Conversation Bridge (v3.7.4).
 
 Security Architecture (OWASP Top 10 Hardened, macOS + Linux + Windows):
 - Zero TCP listeners: Binds an atomic 0600 AF_UNIX socket (macOS/Linux) or current-user-DACL Named Pipe (Windows).
@@ -79,7 +79,7 @@ from platform_security import (  # noqa: E402
 if IS_WINDOWS:
     import msvcrt
 
-BROKER_VERSION = "3.7.3"
+BROKER_VERSION = "3.7.4"
 MAX_SOCKET_LINE_BYTES = 16 * 1024 * 1024
 MAX_CHROME_FRAME_BYTES = 64 * 1024 * 1024
 MAX_HOST_TO_CHROME_BYTES = 980_000
@@ -115,6 +115,42 @@ IDENTITY_ARG_KEYS: tuple[str, ...] = (
     "mode",
     "urlFilter",
     "windowId",
+)
+
+STRING_TOOL_ARG_KEYS: frozenset[str] = frozenset(
+    {
+        "ServerName",
+        "ToolName",
+        "button",
+        "expression",
+        "filePath",
+        "filter",
+        "format",
+        "frameUrlIncludes",
+        "fromRef",
+        "fromSelector",
+        "key",
+        "label",
+        "level",
+        "method",
+        "mode",
+        "promptText",
+        "query",
+        "ref",
+        "rootRef",
+        "savePath",
+        "selector",
+        "state",
+        "text",
+        "toRef",
+        "toSelector",
+        "triggerSelector",
+        "triggerText",
+        "url",
+        "urlFilter",
+        "urlIncludes",
+        "value",
+    }
 )
 
 MAX_ATTACHMENTS_PER_PROMPT = 8
@@ -501,24 +537,34 @@ class AntigravityHubClient:
                 self._catalog_refreshing = False
 
     @staticmethod
-    def _decode_transcript_args(raw_args: Any) -> dict[str, Any]:
+    def _decode_transcript_args(raw_args: Any, *, nested_parsed: bool = False) -> dict[str, Any]:
         if isinstance(raw_args, str):
             try:
                 parsed = json.loads(raw_args)
-                raw_args = parsed if isinstance(parsed, dict) else {}
+                if isinstance(parsed, dict):
+                    return AntigravityHubClient._decode_transcript_args(parsed, nested_parsed=True)
+                return {}
             except Exception:
                 return {}
         if not isinstance(raw_args, dict):
             return {}
+        if nested_parsed:
+            return dict(raw_args)
         out: dict[str, Any] = {}
         for k, v in raw_args.items():
             if isinstance(v, str):
                 stripped = v.strip()
-                if stripped and (
-                    stripped[0] in ('"', "{", "[")
-                    or stripped in ("true", "false", "null")
-                    or stripped.lstrip("-").isdigit()
-                ):
+                is_quoted_str = len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"'
+                can_parse = is_quoted_str or (
+                    k not in STRING_TOOL_ARG_KEYS
+                    and bool(stripped)
+                    and (
+                        stripped[0] in ("{", "[")
+                        or stripped in ("true", "false", "null")
+                        or stripped.lstrip("-").isdigit()
+                    )
+                )
+                if can_parse:
                     try:
                         out[k] = json.loads(stripped)
                         continue
@@ -542,7 +588,8 @@ class AntigravityHubClient:
                 if c_args.get("ServerName") != "chrome-bridge_local_chrome":
                     continue
                 tname = str(c_args.get("ToolName") or "")
-                targs = cls._decode_transcript_args(c_args.get("Arguments"))
+                raw_inner = c_args.get("Arguments")
+                targs = cls._decode_transcript_args(raw_inner, nested_parsed=isinstance(raw_inner, dict))
                 if tname.startswith("chrome_"):
                     extracted.append((tname, targs))
             elif "chrome_" in raw_name:
@@ -565,6 +612,16 @@ class AntigravityHubClient:
         for k in stale_steps:
             self._claimed_step_slots.pop(k, None)
 
+    @staticmethod
+    def _arg_values_equal(req_val: Any, cand_val: Any) -> bool:
+        if req_val == cand_val and type(req_val) is type(cand_val):
+            return True
+        if isinstance(req_val, bool) or isinstance(cand_val, bool):
+            return type(req_val) is type(cand_val) and req_val == cand_val
+        if isinstance(req_val, (int, float, str)) and isinstance(cand_val, (int, float, str)):
+            return str(req_val) == str(cand_val)
+        return req_val == cand_val
+
     @classmethod
     def _tool_args_match(
         cls,
@@ -582,7 +639,7 @@ class AntigravityHubClient:
             req_present = req_val is not None and req_val != ""
             cand_present = cand_val is not None and cand_val != ""
             if req_present:
-                if not cand_present or cand_val != req_val:
+                if not cand_present or not cls._arg_values_equal(req_val, cand_val):
                     return (False, 0)
                 bonus += 500
             elif exact_keys and cand_present:
@@ -628,7 +685,11 @@ class AntigravityHubClient:
 
             t_cid = str(item.get("conversationId") or "").strip()
             t_tool = str(item.get("toolName") or "").strip()
-            t_args = self._decode_transcript_args(item.get("args"))
+            raw_ticket_args = item.get("args")
+            t_args = self._decode_transcript_args(
+                raw_ticket_args,
+                nested_parsed=isinstance(raw_ticket_args, dict),
+            )
             if not UUID_RE.match(t_cid):
                 self._unlink_quiet(tpath)
                 continue
