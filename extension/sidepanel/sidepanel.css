@@ -175,7 +175,7 @@ button {
 }
 
 .ungroup-btn {
-  height: 30px;
+  height: 32px;
   padding: 0 10px;
   border-radius: 8px;
   border: 1px solid var(--border-strong);
@@ -544,7 +544,7 @@ button {
 .turn-steps-btn {
   width: 100%;
   min-width: 0;
-  min-height: 28px;
+  min-height: 32px;
   padding: 4px 8px;
   border-radius: var(--r-sm);
   border: 1px solid var(--border);
@@ -654,7 +654,7 @@ button {
 }
 
 .reply-copy-btn {
-  height: 26px;
+  height: 32px;
   padding: 0 10px;
   border-radius: 6px;
   border: 1px solid var(--border);
@@ -1180,7 +1180,7 @@ button {
 .attach-trigger,
 .model-trigger,
 .effort-trigger {
-  height: 30px;
+  height: 32px;
   border-radius: 8px;
   border: 1px solid var(--border);
   background: var(--bg-subtle);
@@ -1191,7 +1191,7 @@ button {
 }
 
 .attach-trigger {
-  width: 30px;
+  width: 32px;
   padding: 0;
   justify-content: center;
   color: var(--text-secondary);
@@ -1320,6 +1320,15 @@ button {
 .stop-circle {
   background: var(--danger);
   color: #FFFFFF;
+}
+
+.stop-circle:hover:not(:disabled) {
+  filter: brightness(0.92);
+}
+
+.stop-circle:disabled {
+  opacity: 0.65;
+  cursor: default;
 }
 
 .composer-error {
@@ -1741,6 +1750,31 @@ button:focus-visible {
 
 .lightbox-close-btn:active {
   transform: scale(0.96);
+}
+
+@media (max-width: 640px) and (pointer: coarse) {
+  .prompt-textarea,
+  .dialog-prompt-input {
+    font-size: 16px;
+  }
+
+  .ungroup-btn,
+  .settings-btn,
+  .starter-row,
+  .attach-trigger,
+  .model-trigger,
+  .effort-trigger,
+  .send-circle,
+  .stop-circle,
+  .turn-steps-btn,
+  .reply-copy-btn,
+  .done-btn,
+  .custom-select-btn,
+  .inline-opt-btn,
+  .secondary-full-btn {
+    min-width: 40px;
+    min-height: 40px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

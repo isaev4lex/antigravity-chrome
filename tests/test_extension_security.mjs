@@ -1576,6 +1576,82 @@ async function runTests() {
     assert.equal(radioPt.height, 20);
   }
 
+  console.log("7. Testing Stop cancellation across queued tab mutex & Side Panel default-model invariants...");
+  {
+    const panelSrc = fs.readFileSync(path.join(REPO_ROOT, "extension/sidepanel/sidepanel.js"), "utf8");
+    const mainSrc = fs.readFileSync(path.join(REPO_ROOT, "extension/background/main.js"), "utf8");
+
+    assert.equal(
+      panelSrc.includes("famObj.variants[famObj.variants.length - 1]"),
+      false,
+      "_selectFamily must NEVER fall back to variants[last] (XHigh)"
+    );
+    assert.ok(
+      panelSrc.includes('remove(["preferredModelId", "familyVariantsMap"])'),
+      "Side Panel init() must purge legacy auto-saved preferredModelId pollution"
+    );
+    const loadBootMatch = panelSrc.match(/async loadBootstrap[\s\S]*?\n  \}/);
+    assert.ok(loadBootMatch, "loadBootstrap method must exist");
+    assert.equal(
+      loadBootMatch[0].includes("_persistModelChoice"),
+      false,
+      "loadBootstrap must NEVER auto-persist server default models into chrome.storage.local"
+    );
+    assert.ok(
+      panelSrc.includes('this._rpc("ag_stop_conversation"') &&
+        mainSrc.includes('callHost("ag_stop_conversation"'),
+      "Stop button must invoke ag_stop_conversation end-to-end"
+    );
+
+    // Verify queued per-tab mutex actions abort immediately when stopAll() fires
+    let secondActionRan = false;
+    let releaseFirst = null;
+    const stopController = new BrowserActionController({
+      settings: { snapshot: () => ({ autoDetachDebugger: true }) },
+      urlPolicy: new UrlAccessPolicy(),
+      injector: { async ensureReady() { return true; } },
+      tabGroups: {
+        async listGroupedTabsSummary() { return { groups: [], tabs: [{ tabId: 20 }] }; },
+        async assertTabInGroup() { return { groupId: 100, conversationId: "aaaa1111-2222-3333-4444-555555555555" }; },
+        async isTabInAnyGroup() { return true; },
+        async markTabWorking() {},
+        async clearConversationWorking() {},
+      },
+      debuggerPool: {
+        attachedTabIds: [20],
+        openDialogs: [],
+        async send(_tid, method) {
+          if (method === "Runtime.evaluate") {
+            await new Promise((r) => { releaseFirst = r; });
+            return { result: { value: 1 } };
+          }
+          secondActionRan = true;
+          return {};
+        },
+        async detachAll() { return [20]; },
+      },
+      journal: { record() {} },
+      onStateChange: () => {},
+    });
+
+    const p1 = stopController.execute(
+      "eval",
+      { tabId: 20, expression: "1" },
+      { conversationId: "aaaa1111-2222-3333-4444-555555555555" }
+    );
+    const p2 = stopController.execute(
+      "cdp",
+      { tabId: 20, method: "Page.getLayoutMetrics", params: {} },
+      { conversationId: "aaaa1111-2222-3333-4444-555555555555" }
+    );
+    await new Promise((r) => setTimeout(r, 25));
+    await stopController.stopAll("User clicked Stop");
+    releaseFirst?.();
+    await p1;
+    await expectRejects(() => p2, /CANCELLED|cancelled by Stop/, "Queued tab action must abort immediately on Stop");
+    assert.equal(secondActionRan, false, "Queued action after Stop must never dispatch CDP commands");
+  }
+
   console.log("ALL_EXTENSION_AND_MCP_SECURITY_TESTS_PASSED");
   process.exit(0);
 }

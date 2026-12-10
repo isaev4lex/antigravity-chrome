@@ -976,6 +976,7 @@ class ServerSecurityTests(unittest.TestCase):
                 if method == "GetAvailableModels":
                     return {
                         "response": {
+                            "defaultAgentModelId": "gemini-4-neon-high",
                             "models": {
                                 "gemini-4-neon-high": {
                                     "displayName": "Gemini 4 Neon (High)",
@@ -997,6 +998,21 @@ class ServerSecurityTests(unittest.TestCase):
                                     "model": "MODEL_PLACEHOLDER_M534",
                                     "thinkingLevel": 1,
                                 },
+                                "gemini-4-carbon-medium": {
+                                    "displayName": "Gemini 4 Carbon (Medium)",
+                                    "model": "MODEL_PLACEHOLDER_M437",
+                                    "thinkingLevel": 2,
+                                },
+                                "gemini-4-carbon-high": {
+                                    "displayName": "Gemini 4 Carbon (High)",
+                                    "model": "MODEL_PLACEHOLDER_M427",
+                                    "thinkingLevel": 3,
+                                },
+                                "gemini-4-carbon-low": {
+                                    "displayName": "Gemini 4 Carbon (Low)",
+                                    "model": "MODEL_PLACEHOLDER_M438",
+                                    "thinkingLevel": 1,
+                                },
                                 "gemini-4-hydrogen-tiered-high": {
                                     "displayName": "Gemini 4 Hydrogen (High)",
                                     "model": "MODEL_PLACEHOLDER_M530",
@@ -1007,24 +1023,42 @@ class ServerSecurityTests(unittest.TestCase):
                                     "model": "MODEL_PLACEHOLDER_M537",
                                     "thinkingLevel": 3,
                                 },
+                                "claude-opus-5-5-low": {
+                                    "displayName": "Claude Opus 5.5 (Low)",
+                                    "model": "MODEL_PLACEHOLDER_M400",
+                                    "thinkingLevel": 1,
+                                },
+                                "claude-opus-5-5-medium": {
+                                    "displayName": "Claude Opus 5.5 (Medium)",
+                                    "model": "MODEL_PLACEHOLDER_M401",
+                                    "thinkingLevel": 2,
+                                },
                                 "claude-opus-5-5-high": {
                                     "displayName": "Claude Opus 5.5 (High)",
                                     "model": "MODEL_PLACEHOLDER_M402",
                                     "thinkingLevel": 3,
                                 },
-                            }
+                            },
                         }
                     }
                 if method == "GetCascadeModelConfigData":
                     return {
+                        "defaultOverrideModelConfig": {
+                            "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M532"}
+                        },
                         "clientModelConfigs": [
                             {"label": "Gemini 4 Neon (High)", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M532"}},
                             {"label": "Gemini 4 Neon (XHigh)", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M535"}},
                             {"label": "Gemini 4 Neon (Medium)", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M533"}},
                             {"label": "Gemini 4 Neon (Low)", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M534"}},
+                            {"label": "Gemini 4 Carbon (Medium)", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M437"}},
+                            {"label": "Gemini 4 Carbon (High)", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M427"}},
+                            {"label": "Gemini 4 Carbon (Low)", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M438"}},
                             {"label": "Orchestrator (Neon)", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M537"}},
+                            {"label": "Claude Opus 5.5 (Low)", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M400"}},
+                            {"label": "Claude Opus 5.5 (Medium)", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M401"}},
                             {"label": "Claude Opus 5.5 (High)", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M402"}},
-                        ]
+                        ],
                     }
                 if method == "RetrieveUserQuotaSummary":
                     return {
@@ -1051,6 +1085,19 @@ class ServerSecurityTests(unittest.TestCase):
                     }
                 raise AssertionError(f"Unexpected LS RPC: {method}")
 
+            # Even if a recent subagent/chat transcript on disk ran gemini-4-neon-xhigh,
+            # defaultModelId MUST come from LanguageServerService (gemini-4-neon-high), NEVER transcript scraping!
+            polluted_tr_dir = os.path.join(
+                tmp,
+                "brain",
+                "11111111-2222-3333-4444-555555555555",
+                ".system_generated",
+                "logs",
+            )
+            os.makedirs(polluted_tr_dir, exist_ok=True)
+            with open(os.path.join(polluted_tr_dir, "transcript.jsonl"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-xhigh"}) + "\n")
+
             client._post_ls_rpc = fake_ls_rpc
             with mock.patch.object(
                 nh.subprocess,
@@ -1060,6 +1107,7 @@ class ServerSecurityTests(unittest.TestCase):
                 boot = client.get_bootstrap(force_refresh_models=True)
 
             self.assertTrue(boot["available"])
+            self.assertEqual(boot["defaultModelId"], "gemini-4-neon-high")
             model_ids = [m["id"] for m in boot["models"]]
             self.assertEqual(
                 model_ids,
@@ -1068,12 +1116,19 @@ class ServerSecurityTests(unittest.TestCase):
                     "gemini-4-neon-xhigh",
                     "gemini-4-neon-medium",
                     "gemini-4-neon-low",
+                    "gemini-4-carbon-medium",
+                    "gemini-4-carbon-high",
+                    "gemini-4-carbon-low",
+                    "claude-opus-5-5-low",
+                    "claude-opus-5-5-medium",
                     "claude-opus-5-5-high",
                 ],
             )
             self.assertEqual(client.get_effort_order(), ["low", "medium", "high", "xhigh"])
             fams = {f["family"]: f for f in boot["modelFamilies"]}
             self.assertEqual(fams["Gemini 4 Neon"]["defaultId"], "gemini-4-neon-high")
+            self.assertEqual(fams["Gemini 4 Carbon"]["defaultId"], "gemini-4-carbon-medium")
+            self.assertEqual(fams["Claude Opus 5.5"]["defaultId"], "claude-opus-5-5-high")
             self.assertEqual(
                 [v["variant"] for v in fams["Gemini 4 Neon"]["variants"]],
                 ["Low", "Medium", "High", "XHigh"],
@@ -1288,6 +1343,57 @@ class ServerSecurityTests(unittest.TestCase):
             listener.close()
             if sock_dir:
                 shutil.rmtree(sock_dir, ignore_errors=True)
+
+    def test_ag_stop_conversation_cancels_cascade_tree_and_purges_pending_queue(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            client = nh.AntigravityHubClient(mock.MagicMock(), mock.MagicMock(), mock.MagicMock())
+            client._ag_dir = tmp
+            client._pending_msg_root = os.path.join(tmp, "pending-messages")
+            client._discover_verified_hub = lambda: {"pid": 321, "httpPort": 51205, "csrfToken": "tok"}
+
+            running_cid = "aaaa1111-2222-3333-4444-555555555555"
+            idle_cid = "bbbb1111-2222-3333-4444-555555555555"
+            q_running = client._queue_pending_user_message(running_cid, "Queued follow-up")
+            q_idle = client._queue_pending_user_message(idle_cid, "Idle draft")
+            self.assertTrue(os.path.isfile(q_running))
+            self.assertTrue(os.path.isfile(q_idle))
+
+            with self.assertRaises(ValueError):
+                client.dispatch("ag_stop_conversation", {"conversationId": "../traversal"})
+
+            ls_calls: list[tuple[str, dict]] = []
+            run_states = {running_cid: "RUN_STATE_RUNNING", idle_cid: "RUN_STATE_IDLE"}
+
+            def fake_conv_rpc(_hub: dict, method: str, payload: dict) -> dict:
+                self.assertEqual(method, "GetConversation")
+                cid = payload["conversationId"]
+                return {"state": {"runState": run_states[cid]}}
+
+            def fake_ls_stop(_hub: dict, method: str, payload: dict) -> dict:
+                ls_calls.append((method, payload))
+                if method == "CancelCascadeInvocation":
+                    run_states[payload["cascadeId"]] = "RUN_STATE_IDLE"
+                return {}
+
+            client._post_conversation_rpc = fake_conv_rpc
+            client._post_ls_rpc = fake_ls_stop
+
+            res = client.dispatch(
+                "ag_stop_conversation",
+                {"conversationIds": [running_cid, idle_cid], "onlyRunning": True},
+            )
+            self.assertTrue(res["stopped"])
+            self.assertEqual(res["stoppedIds"], [running_cid])
+            self.assertEqual(res["runState"], "RUN_STATE_IDLE")
+            self.assertFalse(os.path.exists(q_running))
+            self.assertTrue(os.path.isfile(q_idle))
+            self.assertEqual(
+                ls_calls,
+                [
+                    ("CancelCascadeInvocation", {"cascadeId": running_cid, "killBackgroundTasks": True}),
+                    ("ForceStopCascadeTree", {"conversationId": running_cid}),
+                ],
+            )
 
 
 if __name__ == "__main__":

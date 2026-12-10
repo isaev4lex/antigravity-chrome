@@ -13,6 +13,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 PY_FILES = [
     "server/native-host.py",
+    "server/model_catalog.py",
     "server/platform_security.py",
     "server/win32_ipc.py",
     "server/pre-invocation-hook.py",
@@ -23,6 +24,7 @@ PY_FILES = [
 
 AST_CHECK_FILES = [
     ("server/native-host.py", 3500),
+    ("server/model_catalog.py", 650),
     ("server/platform_security.py", 650),
     ("server/win32_ipc.py", 650),
     ("server/pre-invocation-hook.py", 650),

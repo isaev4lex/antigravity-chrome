@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Antigravity Chrome Native Messaging Host, Kernel-Verified Local IPC Broker,
-and Local Antigravity Conversation Bridge (v3.7.4).
+and Local Antigravity Conversation Bridge (v3.7.6).
 
 Security Architecture (OWASP Top 10 Hardened, macOS + Linux + Windows):
 - Zero TCP listeners: Binds an atomic 0600 AF_UNIX socket (macOS/Linux) or current-user-DACL Named Pipe (Windows).
@@ -52,6 +52,7 @@ _SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SERVER_DIR not in sys.path:
     sys.path.insert(0, _SERVER_DIR)
 
+from model_catalog import LanguageServerModelCatalog, MODEL_ID_RE  # noqa: E402
 from platform_security import (  # noqa: E402
     CTL_KERN,
     IS_LINUX,
@@ -79,7 +80,7 @@ from platform_security import (  # noqa: E402
 if IS_WINDOWS:
     import msvcrt
 
-BROKER_VERSION = "3.7.4"
+BROKER_VERSION = "3.7.6"
 MAX_SOCKET_LINE_BYTES = 16 * 1024 * 1024
 MAX_CHROME_FRAME_BYTES = 64 * 1024 * 1024
 MAX_HOST_TO_CHROME_BYTES = 980_000
@@ -222,7 +223,6 @@ UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]
 SENDER_UUID_RE = re.compile(
     r"\bsender=([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\b"
 )
-MODEL_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{1,80}$")
 SAFE_EXT_RE = re.compile(r"^\.[a-z0-9]{1,16}$")
 MEDIA_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.[A-Za-z0-9]{1,16}$")
 ATTACHED_LINK_RE = re.compile(r"\[Attached:\s*([^\]]+)\]\(file://(/[^)\s]+)\)")
@@ -452,6 +452,7 @@ class AntigravityHubClient:
         self._models_lock = threading.Lock()
         self._models_cache: tuple[float, list[dict[str, str]]] = (0.0, [])
         self._effort_order_cache: tuple[float, list[str]] = (0.0, [])
+        self._default_model_cache: tuple[float, str] = (0.0, "")
         self._quota_cache: tuple[float, list[dict[str, Any]]] = (0.0, [])
         self._catalog_refreshing = False
         self._title_cache_lock = threading.Lock()
@@ -1120,6 +1121,8 @@ class AntigravityHubClient:
             )
         if method == "ag_send_prompt":
             return self.send_prompt(params)
+        if method == "ag_stop_conversation":
+            return self.stop_conversation(params)
         if method == "ag_get_media_preview":
             return self.get_media_preview(
                 str(params.get("conversationId") or ""),
@@ -1142,71 +1145,19 @@ class AntigravityHubClient:
         models = self.list_models(force_refresh=False)
         effort_order = self.get_effort_order(force_refresh=False)
         quota_groups = self.get_quota_groups(force_refresh=False)
-        valid_ids = {m["id"] for m in models}
-        desktop_model = self._detect_active_desktop_model(valid_ids)
-        if not models and desktop_model:
-            models = [
-                {
-                    "id": desktop_model,
-                    "label": desktop_model,
-                    "family": desktop_model,
-                    "variant": "",
-                }
-            ]
         families = self.group_models_into_families(models, effort_order, quota_groups)
-        if not desktop_model and families:
-            desktop_model = families[0]["defaultId"]
+        valid_ids = {m["id"] for m in models}
+        default_model = self.get_default_model_id(force_refresh=False)
+        if (not default_model or (valid_ids and default_model not in valid_ids)) and families:
+            default_model = families[0]["defaultId"]
         return {
             "available": hub is not None,
             "models": models,
             "modelFamilies": families,
             "quotaGroups": quota_groups,
-            "defaultModelId": desktop_model,
+            "defaultModelId": default_model,
             "projects": sorted(projects.values(), key=lambda p: p["name"].lower()),
         }
-
-    def _detect_active_desktop_model(self, valid_ids: set[str]) -> str:
-        """Reads the newest active model ID used in Antigravity Desktop so Chrome matches it out of the box."""
-        brain_dir = os.path.join(self._ag_dir, "brain")
-        if not os.path.isdir(brain_dir):
-            return ""
-        candidates: list[tuple[float, str]] = []
-        try:
-            for entry in os.scandir(brain_dir):
-                if not entry.is_dir() or not UUID_RE.match(entry.name):
-                    continue
-                tr_path = os.path.join(entry.path, ".system_generated", "logs", "transcript.jsonl")
-                try:
-                    st = os.stat(tr_path)
-                    candidates.append((st.st_mtime, tr_path))
-                except OSError:
-                    continue
-        except OSError:
-            return ""
-
-        candidates.sort(key=lambda item: item[0], reverse=True)
-        for _mtime, tr_path in candidates[:8]:
-            try:
-                size = os.path.getsize(tr_path)
-                with open(tr_path, "rb") as fh:
-                    if size > 32768:
-                        fh.seek(size - 32768)
-                        fh.readline()
-                    lines = fh.read().decode("utf-8", errors="replace").splitlines()
-                for line in reversed(lines):
-                    if not line.strip():
-                        continue
-                    try:
-                        step = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if step.get("type") == "PLANNER_RESPONSE":
-                        mid = str(step.get("model") or "").strip()
-                        if mid and (not valid_ids or mid in valid_ids):
-                            return mid
-            except OSError:
-                continue
-        return ""
 
     def _refresh_ls_models_and_effort(self) -> tuple[list[dict[str, str]], list[str]]:
         hub = self._discover_verified_hub()
@@ -1215,16 +1166,32 @@ class AntigravityHubClient:
                 avail = self._post_ls_rpc(hub, "GetAvailableModels", {})
                 cascade = self._post_ls_rpc(hub, "GetCascadeModelConfigData", {})
                 models, effort_order = self.parse_ls_model_catalog(avail, cascade)
+                default_mid = self.resolve_ls_default_model_id(avail, cascade, models)
                 now = time.time()
                 with self._models_lock:
                     if models:
                         self._models_cache = (now, models)
                     if effort_order:
                         self._effort_order_cache = (now, effort_order)
-            except Exception:
-                pass
+                    if default_mid:
+                        self._default_model_cache = (now, default_mid)
+            except (OSError, ValueError, KeyError, TypeError):
+                return self._snapshot_models_and_effort()
+        return self._snapshot_models_and_effort()
+
+    def _snapshot_models_and_effort(self) -> tuple[list[dict[str, str]], list[str]]:
         with self._models_lock:
             return (list(self._models_cache[1]), list(self._effort_order_cache[1]))
+
+    def get_default_model_id(self, force_refresh: bool = False) -> str:
+        now = time.time()
+        with self._models_lock:
+            cached_at, cached_default = self._default_model_cache
+            if not force_refresh and cached_default and (now - cached_at) < MODELS_CACHE_TTL_SECONDS:
+                return cached_default
+        self._refresh_ls_models_and_effort()
+        with self._models_lock:
+            return self._default_model_cache[1]
 
     def list_models(self, force_refresh: bool = False) -> list[dict[str, str]]:
         """Fetches the live model catalog from the verified local language_server without spawning CLI binaries."""
@@ -1244,75 +1211,8 @@ class AntigravityHubClient:
         models, _ = self._refresh_ls_models_and_effort()
         return models
 
-    @classmethod
-    def parse_ls_model_catalog(
-        cls,
-        avail_payload: dict[str, Any],
-        cascade_payload: dict[str, Any],
-    ) -> tuple[list[dict[str, str]], list[str]]:
-        avail_root = avail_payload.get("response") if isinstance(avail_payload.get("response"), dict) else avail_payload
-        raw_models = avail_root.get("models") if isinstance(avail_root, dict) else {}
-        if not isinstance(raw_models, dict):
-            raw_models = {}
-
-        by_placeholder: dict[str, tuple[str, dict[str, Any]]] = {}
-        for mid in sorted(raw_models.keys()):
-            info = raw_models.get(mid)
-            if not isinstance(info, dict):
-                continue
-            placeholder = str(info.get("model") or "").strip()
-            if not placeholder:
-                continue
-            existing = by_placeholder.get(placeholder)
-            if existing is None or ("tiered" in existing[0].lower() and "tiered" not in mid.lower()):
-                by_placeholder[placeholder] = (mid, info)
-
-        candidates: list[tuple[str, str, dict[str, Any]]] = []
-        cascade_cfgs = cascade_payload.get("clientModelConfigs") if isinstance(cascade_payload, dict) else None
-        if isinstance(cascade_cfgs, list) and cascade_cfgs:
-            for cfg in cascade_cfgs:
-                if not isinstance(cfg, dict):
-                    continue
-                alias = cfg.get("modelOrAlias") if isinstance(cfg.get("modelOrAlias"), dict) else {}
-                ph = str(alias.get("model") or "").strip()
-                matched = by_placeholder.get(ph)
-                if matched is None:
-                    continue
-                mid, info = matched
-                label = str(cfg.get("label") or info.get("displayName") or "").strip()
-                candidates.append((mid, label, info))
-        else:
-            for mid, info in raw_models.items():
-                if not isinstance(info, dict) or "tiered" in str(mid).lower():
-                    continue
-                label = str(info.get("displayName") or "").strip()
-                if label:
-                    candidates.append((str(mid), label, info))
-
-        models: list[dict[str, str]] = []
-        seen: set[str] = set()
-        effort_levels: dict[str, tuple[int, int]] = {}
-        for idx, (model_id, label, info) in enumerate(candidates):
-            if not model_id or not label or not MODEL_ID_RE.match(model_id) or model_id in seen:
-                continue
-            if "orchestrator" in model_id.lower():
-                continue
-            seen.add(model_id)
-            fam_match = re.match(r"^(.+?)\s*\(([^)]+)\)$", label)
-            family = fam_match.group(1).strip() if fam_match else label
-            variant = fam_match.group(2).strip() if fam_match else ""
-            models.append({"id": model_id, "label": label, "family": family, "variant": variant})
-            level = info.get("thinkingLevel")
-            if variant and isinstance(level, int) and not isinstance(level, bool):
-                vlow = variant.lower()
-                prev = effort_levels.get(vlow)
-                if prev is None or level < prev[0]:
-                    effort_levels[vlow] = (level, idx if prev is None else prev[1])
-
-        effort_order = [
-            vlow for vlow, _meta in sorted(effort_levels.items(), key=lambda item: (item[1][0], item[1][1]))
-        ]
-        return (models, effort_order)
+    parse_ls_model_catalog = staticmethod(LanguageServerModelCatalog.parse_ls_model_catalog)
+    resolve_ls_default_model_id = staticmethod(LanguageServerModelCatalog.resolve_ls_default_model_id)
 
     def get_effort_order(self, force_refresh: bool = False) -> list[str]:
         """Returns lightest-to-heaviest effort tier order derived from local LanguageServerService thinkingLevel."""
@@ -1351,137 +1251,14 @@ class AntigravityHubClient:
                 with self._models_lock:
                     self._quota_cache = (time.time(), parsed)
                 return list(parsed)
-        except Exception:
-            pass
+        except (OSError, ValueError, KeyError, TypeError):
+            return list(cached_groups) if cached_groups else []
         return list(cached_groups) if cached_groups else []
 
-    @staticmethod
-    def parse_quota_summary(payload: dict[str, Any]) -> list[dict[str, Any]]:
-        resp_groups = (payload.get("response") or {}).get("groups") if isinstance(payload, dict) else None
-        cmd_groups = ((payload.get("command") or {}).get("data") or {}).get("groups") if isinstance(payload, dict) else None
-        raw_groups = resp_groups if isinstance(resp_groups, list) else cmd_groups
-        if not isinstance(raw_groups, list):
-            return []
-
-        out: list[dict[str, Any]] = []
-        for grp in raw_groups:
-            if not isinstance(grp, dict):
-                continue
-            gname = str(grp.get("displayName") or grp.get("name") or "").strip()
-            gdesc = str(grp.get("description") or "").strip()
-            buckets = grp.get("buckets") if isinstance(grp.get("buckets"), list) else []
-
-            five_h_pct: int | None = None
-            weekly_pct: int | None = None
-            five_h_desc = ""
-            weekly_desc = ""
-
-            for b in buckets:
-                if not isinstance(b, dict):
-                    continue
-                win = str(b.get("window") or "").strip().lower()
-                frac = b.get("remainingFraction")
-                if frac is None:
-                    frac = b.get("remaining_fraction")
-                if not isinstance(frac, (int, float)) or isinstance(frac, bool):
-                    continue
-                pct = max(0, min(100, int(round(float(frac) * 100.0))))
-                bdesc = str(b.get("description") or "").strip()
-                if win == "5h":
-                    five_h_pct = pct
-                    five_h_desc = bdesc
-                elif win == "weekly":
-                    weekly_pct = pct
-                    weekly_desc = bdesc
-
-            out.append(
-                {
-                    "name": gname,
-                    "description": gdesc,
-                    "fiveHourPct": five_h_pct,
-                    "weeklyPct": weekly_pct,
-                    "fiveHourHint": five_h_desc,
-                    "weeklyHint": weekly_desc,
-                }
-            )
-        return out
-
-    parse_agy_usage_json = parse_quota_summary
-
-    @staticmethod
-    def _match_quota_for_family(family: str, quota_groups: list[dict[str, Any]]) -> dict[str, Any] | None:
-        if not family or not quota_groups:
-            return None
-        fam_low = family.lower()
-        for grp in quota_groups:
-            desc_low = str(grp.get("description") or "").lower()
-            if fam_low in desc_low:
-                return {
-                    "fiveHourPct": grp.get("fiveHourPct"),
-                    "weeklyPct": grp.get("weeklyPct"),
-                    "fiveHourHint": grp.get("fiveHourHint") or "",
-                    "weeklyHint": grp.get("weeklyHint") or "",
-                }
-        first_token = fam_low.split()[0] if fam_low.split() else ""
-        if first_token:
-            for grp in quota_groups:
-                name_low = str(grp.get("name") or "").lower()
-                if first_token in name_low:
-                    return {
-                        "fiveHourPct": grp.get("fiveHourPct"),
-                        "weeklyPct": grp.get("weeklyPct"),
-                        "fiveHourHint": grp.get("fiveHourHint") or "",
-                        "weeklyHint": grp.get("weeklyHint") or "",
-                    }
-        return None
-
-    @classmethod
-    def group_models_into_families(
-        cls,
-        models: list[dict[str, str]],
-        effort_order: list[str] | None = None,
-        quota_groups: list[dict[str, Any]] | None = None,
-    ) -> list[dict[str, Any]]:
-        """
-        Dynamically groups flat `(id, label)` model entries from `agy models`, ordering
-        variants by Antigravity's `/effort` tier order and attaching live `/usage` quotas,
-        with zero hardcoded model or effort strings.
-        """
-        rank_map = {name.lower(): idx for idx, name in enumerate(effort_order or [])}
-        order: list[str] = []
-        grouped: dict[str, list[dict[str, str]]] = {}
-
-        for item in models:
-            fam = item.get("family") or item.get("label") or item["id"]
-            if fam not in grouped:
-                order.append(fam)
-                grouped[fam] = []
-            grouped[fam].append(
-                {
-                    "id": item["id"],
-                    "variant": item.get("variant") or "",
-                    "label": item["label"],
-                }
-            )
-
-        out: list[dict[str, Any]] = []
-        for fam in order:
-            raw_variants = grouped[fam]
-            default_id = raw_variants[0]["id"]
-            if rank_map and all(v["variant"].lower() in rank_map for v in raw_variants):
-                variants = sorted(raw_variants, key=lambda v: rank_map[v["variant"].lower()])
-            else:
-                variants = raw_variants
-
-            out.append(
-                {
-                    "family": fam,
-                    "defaultId": default_id,
-                    "variants": variants,
-                    "quota": cls._match_quota_for_family(fam, quota_groups or []),
-                }
-            )
-        return out
+    parse_quota_summary = staticmethod(LanguageServerModelCatalog.parse_quota_summary)
+    parse_agy_usage_json = staticmethod(LanguageServerModelCatalog.parse_quota_summary)
+    _match_quota_for_family = staticmethod(LanguageServerModelCatalog.match_quota_for_family)
+    group_models_into_families = staticmethod(LanguageServerModelCatalog.group_models_into_families)
 
     @staticmethod
     def _is_conversation_not_found(exc: urllib.error.HTTPError) -> bool:
@@ -1503,7 +1280,82 @@ class AntigravityHubClient:
             if os.path.isdir(conv_dir) and not os.path.islink(conv_dir):
                 shutil.rmtree(conv_dir, ignore_errors=True)
         except OSError:
-            pass
+            return
+
+    def _purge_pending_messages(self, cid: str) -> None:
+        if not UUID_RE.match(cid):
+            return
+        conv_dir = os.path.join(self._pending_msg_root, cid)
+        try:
+            if os.path.islink(conv_dir) or not os.path.isdir(conv_dir):
+                return
+            for entry in os.scandir(conv_dir):
+                if entry.is_file(follow_symlinks=False) and not entry.is_symlink():
+                    self._unlink_quiet(entry.path)
+        except OSError:
+            return
+
+    def stop_conversation(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Cancels active LanguageServerService invocations, background tasks, and child subagents."""
+        single_raw = str(params.get("conversationId") or "").strip()
+        if single_raw and single_raw != "__new__" and not UUID_RE.match(single_raw):
+            raise ValueError("Invalid conversation UUID")
+        raw_list = params.get("conversationIds") if isinstance(params.get("conversationIds"), list) else []
+        only_running = bool(params.get("onlyRunning"))
+
+        targets: list[str] = []
+        for item in ([single_raw] if UUID_RE.match(single_raw) else []) + list(raw_list[:32]):
+            cid = str(item or "").strip()
+            if UUID_RE.match(cid) and cid not in targets:
+                targets.append(cid)
+
+        hub = self._discover_verified_hub()
+        if not targets:
+            return {"stopped": True, "stoppedIds": [], "runState": "RUN_STATE_IDLE", "hubRunning": hub is not None}
+        if hub is None:
+            for cid in targets:
+                self._purge_pending_messages(cid)
+            return {"stopped": False, "stoppedIds": [], "runState": "RUN_STATE_IDLE", "hubRunning": False}
+
+        stopped_ids: list[str] = []
+        last_state = "RUN_STATE_IDLE"
+        rpc_errors: list[str] = []
+        for cid in targets:
+            if only_running:
+                try:
+                    conv = self._post_conversation_rpc(hub, "GetConversation", {"conversationId": cid})
+                    if str((conv.get("state") or {}).get("runState") or "") != "RUN_STATE_RUNNING":
+                        continue
+                except (OSError, ValueError, KeyError, TypeError):
+                    continue
+            self._purge_pending_messages(cid)
+            for method, body in (
+                ("CancelCascadeInvocation", {"cascadeId": cid, "killBackgroundTasks": True}),
+                ("ForceStopCascadeTree", {"conversationId": cid}),
+            ):
+                try:
+                    self._post_ls_rpc(hub, method, body)
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    rpc_errors.append(f"{method}:{exc}")
+            stopped_ids.append(cid)
+            for _ in range(6):
+                try:
+                    conv = self._post_conversation_rpc(hub, "GetConversation", {"conversationId": cid})
+                    last_state = str((conv.get("state") or {}).get("runState") or "RUN_STATE_IDLE")
+                    if last_state != "RUN_STATE_RUNNING":
+                        break
+                except (OSError, ValueError, KeyError, TypeError):
+                    last_state = "RUN_STATE_IDLE"
+                    break
+                time.sleep(0.07)
+
+        return {
+            "stopped": True,
+            "stoppedIds": stopped_ids,
+            "runState": last_state,
+            "hubRunning": True,
+            "warnings": rpc_errors[:4],
+        }
 
     def check_conversations(self, raw_ids: Any) -> dict[str, Any]:
         if not isinstance(raw_ids, list) or not raw_ids:

@@ -378,7 +378,11 @@ class ExtensionApplication {
 
     chrome.commands.onCommand.addListener((command, tab) => {
       if (command === "stop-agent") {
-        this.actions.stopAll("Stopped via shortcut").catch(() => {});
+        this._stopEverything({
+          tabId: tab?.id ?? null,
+          allRunningIfUnbound: true,
+          reason: "Stopped via shortcut",
+        }).catch(() => {});
         return;
       }
 
@@ -410,7 +414,16 @@ class ExtensionApplication {
         ) {
           return false;
         }
-        this.actions.stopAll("Stopped from UI").then((res) => sendResponse({ ok: true, result: res }));
+        const safeStop = PayloadSanitizer.sanitize(rawMsg);
+        this._stopEverything({
+          conversationId: String(safeStop.conversationId || ""),
+          groupId: typeof safeStop.groupId === "number" ? safeStop.groupId : null,
+          tabId: sender.tab?.id ?? (typeof safeStop.tabId === "number" ? safeStop.tabId : null),
+          allRunningIfUnbound: sender.tab?.id == null && !safeStop.conversationId,
+          reason: "Stopped from UI",
+        })
+          .then((res) => sendResponse({ ok: true, result: res }))
+          .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
         return true;
       }
 
@@ -558,6 +571,14 @@ class ExtensionApplication {
       case "ag_send_prompt":
         return await this._handlePanelSendPrompt(msg);
 
+      case "ag_stop_conversation":
+        return await this._stopEverything({
+          conversationId: String(msg.conversationId || ""),
+          groupId: typeof msg.groupId === "number" ? msg.groupId : null,
+          tabId: typeof msg.tabId === "number" ? msg.tabId : null,
+          reason: "Stopped from Side Panel",
+        });
+
       case "get_page_selection": {
         const active = await this._resolvePanelContextTab(msg);
         if (!active || active.id == null || !this.urlPolicy.isAutomatableTabUrl(active.url)) {
@@ -621,6 +642,61 @@ class ExtensionApplication {
       default:
         throw new Error(`Unknown panel command: ${String(msg.command)}`);
     }
+  }
+
+  async _stopEverything({
+    conversationId = "",
+    groupId = null,
+    tabId = null,
+    allRunningIfUnbound = false,
+    reason = "Stopped by user",
+  } = {}) {
+    const localStop = await this.actions.stopAll(reason).catch(() => ({ stopped: true, reason }));
+    const targetIds = new Set();
+
+    const cleanExplicit = String(conversationId || "").trim();
+    if (cleanExplicit && cleanExplicit !== "__new__") {
+      targetIds.add(cleanExplicit);
+    }
+    if (typeof groupId === "number") {
+      const grpBinding = this.tabGroups.getBinding(groupId);
+      if (grpBinding?.conversationId) {
+        targetIds.add(grpBinding.conversationId);
+      }
+    }
+    if (typeof tabId === "number" && tabId > 0) {
+      const tabBinding = await this.tabGroups.getBindingForTab(tabId).catch(() => null);
+      if (tabBinding?.conversationId) {
+        targetIds.add(tabBinding.conversationId);
+      }
+    }
+
+    let hostStop = null;
+    if (this.transport.isConnected) {
+      if (targetIds.size > 0) {
+        hostStop = await this.transport
+          .callHost("ag_stop_conversation", { conversationIds: [...targetIds] }, 6000)
+          .catch(() => null);
+      } else if (allRunningIfUnbound) {
+        const boundIds = this.tabGroups.getBoundConversationIds();
+        if (boundIds.length > 0) {
+          hostStop = await this.transport
+            .callHost(
+              "ag_stop_conversation",
+              { conversationIds: boundIds, onlyRunning: true },
+              6000
+            )
+            .catch(() => null);
+        }
+      }
+    }
+
+    this.panelHub.scheduleBroadcast();
+    return {
+      ...localStop,
+      stoppedIds: hostStop?.stoppedIds || [...targetIds],
+      runState: hostStop?.runState || "RUN_STATE_IDLE",
+    };
   }
 }
 

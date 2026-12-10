@@ -280,6 +280,7 @@ class ConversationSidePanel {
     this._familySelectedVariant = new Map();
 
     this._selectedModelId = "";
+    this._hasExplicitUserModel = false;
     this._lastModelsSyncTs = 0;
     this._popoverOpen = false;
     /** @type {"model" | "effort" | null} */
@@ -325,6 +326,8 @@ class ConversationSidePanel {
     this._dragDepth = 0;
 
     this._sending = false;
+    this._stopping = false;
+    this._stopSeq = 0;
     this._pollTimer = null;
 
     this._port = new PanelPortConnection({
@@ -340,17 +343,21 @@ class ConversationSidePanel {
 
     try {
       const saved = await chrome.storage.local.get({
-        preferredModelId: "",
+        userSelectedModelId: "",
         preferredProjectId: "",
-        familyVariantsMap: {},
+        userFamilyVariantsMap: {},
       });
-      this._selectedModelId = typeof saved.preferredModelId === "string" ? saved.preferredModelId : "";
-      this._preferredProjectId = typeof saved.preferredProjectId === "string" ? saved.preferredProjectId : "";
-      if (saved.familyVariantsMap && typeof saved.familyVariantsMap === "object") {
-        for (const [fam, id] of Object.entries(saved.familyVariantsMap)) {
+      this._selectedModelId =
+        typeof saved.userSelectedModelId === "string" ? saved.userSelectedModelId : "";
+      this._hasExplicitUserModel = Boolean(this._selectedModelId);
+      this._preferredProjectId =
+        typeof saved.preferredProjectId === "string" ? saved.preferredProjectId : "";
+      if (saved.userFamilyVariantsMap && typeof saved.userFamilyVariantsMap === "object") {
+        for (const [fam, id] of Object.entries(saved.userFamilyVariantsMap)) {
           if (typeof id === "string") this._familySelectedVariant.set(fam, id);
         }
       }
+      chrome.storage.local.remove(["preferredModelId", "familyVariantsMap"]).catch(() => {});
     } catch {}
 
     await this._port.start();
@@ -634,7 +641,7 @@ class ConversationSidePanel {
     });
 
     this._els.btnStop.addEventListener("click", () => {
-      chrome.runtime.sendMessage({ type: MSG.USER_STOP_ALL }).catch(() => {});
+      this._stopConversation();
     });
 
     this._els.promptInput.addEventListener("input", () => {
@@ -705,8 +712,15 @@ class ConversationSidePanel {
         }
       }
 
-      // Resolve real active model strictly against Antigravity's live catalog
-      if (!this._selectedModelId || !this._modelById.has(this._selectedModelId)) {
+      // Resolve real active model strictly against Antigravity's live catalog (never auto-persisting server defaults)
+      if (
+        !this._hasExplicitUserModel ||
+        !this._selectedModelId ||
+        !this._modelById.has(this._selectedModelId)
+      ) {
+        if (this._selectedModelId && !this._modelById.has(this._selectedModelId)) {
+          this._hasExplicitUserModel = false;
+        }
         const desktopModel = typeof data.defaultModelId === "string" ? data.defaultModelId : "";
         if (desktopModel && this._modelById.has(desktopModel)) {
           this._selectedModelId = desktopModel;
@@ -718,9 +732,8 @@ class ConversationSidePanel {
       }
 
       const activeMeta = this._modelById.get(this._selectedModelId);
-      if (activeMeta?.family) {
+      if (this._hasExplicitUserModel && activeMeta?.family) {
         this._familySelectedVariant.set(activeMeta.family, activeMeta.id);
-        this._persistModelChoice(activeMeta);
       }
 
       this._renderModelTrigger();
@@ -737,6 +750,7 @@ class ConversationSidePanel {
     const meta = this._modelById.get(modelId);
     if (!meta) return;
     this._selectedModelId = meta.id;
+    this._hasExplicitUserModel = true;
     if (meta.family) {
       this._familySelectedVariant.set(meta.family, meta.id);
     }
@@ -750,8 +764,8 @@ class ConversationSidePanel {
     const mapObj = Object.fromEntries(this._familySelectedVariant.entries());
     chrome.storage.local
       .set({
-        preferredModelId: meta.id,
-        familyVariantsMap: mapObj,
+        userSelectedModelId: meta.id,
+        userFamilyVariantsMap: mapObj,
       })
       .catch(() => {});
   }
@@ -761,7 +775,7 @@ class ConversationSidePanel {
     const currentMeta = this._modelById.get(this._selectedModelId) || null;
     const currentVariantLower = (currentMeta?.variant || "").toLowerCase();
 
-    // Keep the user's current effort tier when available on the newly chosen model
+    // Keep the user's current effort tier when available; otherwise fall back to remembered or family default (never XHigh)
     let targetId = "";
     if (currentVariantLower) {
       const sameTier = famObj.variants.find(
@@ -770,13 +784,16 @@ class ConversationSidePanel {
       if (sameTier) {
         targetId = sameTier.id;
       } else {
-        // Fallback to remembered variant or highest available tier on that model
         targetId =
           this._familySelectedVariant.get(famObj.family) ||
-          famObj.variants[famObj.variants.length - 1].id;
+          famObj.defaultId ||
+          famObj.variants[0].id;
       }
     } else {
-      targetId = this._familySelectedVariant.get(famObj.family) || famObj.defaultId;
+      targetId =
+        this._familySelectedVariant.get(famObj.family) ||
+        famObj.defaultId ||
+        famObj.variants[0].id;
     }
 
     this._selectModelId(targetId);
@@ -1712,6 +1729,7 @@ class ConversationSidePanel {
     this._chatActiveStep = this._conversationId ? "Thinking..." : "Starting conversation...";
     this._renderRunningState();
 
+    const sendStopSeq = this._stopSeq;
     try {
       const res = await this._rpc("ag_send_prompt", {
         groupId: this._boundGroupId,
@@ -1738,6 +1756,17 @@ class ConversationSidePanel {
       if (res?.conversationId) {
         this._conversationId = res.conversationId;
         this._renderModelTrigger();
+        if (this._stopSeq !== sendStopSeq) {
+          await this._rpc("ag_stop_conversation", {
+            conversationId: res.conversationId,
+            groupId: this._boundGroupId,
+          }).catch(() => {});
+          this._chatRunState = "RUN_STATE_IDLE";
+          this._chatActiveStep = "";
+          this._renderRunningState();
+          setTimeout(() => this._refreshConversation(false), 250);
+          return;
+        }
       }
       setTimeout(() => this._refreshConversation(true), 600);
     } catch (err) {
@@ -1991,7 +2020,50 @@ class ConversationSidePanel {
     return wrap;
   }
 
+  async _stopConversation() {
+    if (this._stopping) return;
+    this._stopSeq += 1;
+    this._stopping = true;
+    this._els.btnStop.disabled = true;
+    this._els.runningBar.classList.remove("hidden");
+    this._els.runningLabel.textContent = "Stopping...";
+
+    try {
+      await this._rpc("ag_stop_conversation", {
+        conversationId: this._conversationId,
+        groupId: this._boundGroupId,
+      });
+    } catch {
+      await chrome.runtime
+        .sendMessage({
+          type: MSG.USER_STOP_ALL,
+          conversationId: this._conversationId,
+          groupId: this._boundGroupId,
+        })
+        .catch(() => {});
+    } finally {
+      this._stopping = false;
+      this._els.btnStop.disabled = false;
+      this._chatRunState = "RUN_STATE_IDLE";
+      this._chatActiveStep = "";
+      this._renderRunningState();
+      this._syncComposerHeight();
+    }
+
+    if (this._conversationId) {
+      await this._refreshConversation(false);
+      setTimeout(() => this._refreshConversation(false), 450);
+    }
+  }
+
   _renderRunningState() {
+    if (this._stopping) {
+      this._els.runningBar.classList.remove("hidden");
+      this._els.runningLabel.textContent = "Stopping...";
+      this._els.btnStop.classList.remove("hidden");
+      this._els.btnSend.classList.add("hidden");
+      return;
+    }
     const browserBusy = (this._snap?.activeActionCount || 0) > 0;
     const chatBusy = Boolean(this._conversationId) && this._chatRunState === "RUN_STATE_RUNNING";
     const busy = browserBusy || chatBusy;

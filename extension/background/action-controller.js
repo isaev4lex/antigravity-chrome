@@ -231,11 +231,13 @@ export class BrowserActionController {
     let targetHost = "";
 
     try {
-      const runAction = () =>
-        this._route(action, params, caller, checkCancelled, (tab) => {
+      const runAction = () => {
+        checkCancelled();
+        return this._route(action, params, caller, checkCancelled, (tab) => {
           targetTabId = tab?.id ?? targetTabId;
           targetHost = UrlAccessPolicy.extractHost(tab?.url || params?.url || "");
         });
+      };
       const shouldSerializeOnTab =
         typeof params?.tabId === "number" &&
         Number.isInteger(params.tabId) &&
