@@ -1764,6 +1764,8 @@ button:focus-visible {
   .attach-trigger,
   .model-trigger,
   .effort-trigger,
+  .model-select-row,
+  .effort-direct-row,
   .send-circle,
   .stop-circle,
   .turn-steps-btn,
@@ -1772,8 +1774,8 @@ button:focus-visible {
   .custom-select-btn,
   .inline-opt-btn,
   .secondary-full-btn {
-    min-width: 40px;
-    min-height: 40px;
+    min-width: 44px;
+    min-height: 44px;
   }
 }
 

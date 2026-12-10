@@ -1602,6 +1602,16 @@ async function runTests() {
         mainSrc.includes('callHost("ag_stop_conversation"'),
       "Stop button must invoke ag_stop_conversation end-to-end"
     );
+    assert.equal(
+      panelSrc.includes("if (this._conversationId) return;"),
+      false,
+      "Model and Effort pickers must NEVER be locked inside an existing conversation"
+    );
+    assert.equal(
+      panelSrc.includes("Model is fixed once conversation starts"),
+      false,
+      "Legacy model-lock tooltip must be completely removed"
+    );
 
     // Verify queued per-tab mutex actions abort immediately when stopAll() fires
     let secondActionRan = false;

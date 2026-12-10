@@ -31,6 +31,7 @@ class ExtensionApplication {
     /** @type {Map<string, ReturnType<typeof setTimeout>>} */
     this._titleSyncTimers = new Map();
     this._convSyncInFlight = false;
+    this._pendingBrokerReloadVersion = "";
 
     // Install unbypassable object-capability membrane on chrome.tabs / scripting / debugger
     this.enforcer = installGroupCapabilityMembrane({
@@ -100,7 +101,11 @@ class ExtensionApplication {
   }
 
   async _maybeAutoReloadForUpgradedBroker(brokerVersion) {
-    if (!brokerVersion || brokerVersion === EXTENSION_VERSION) return;
+    if (!brokerVersion || brokerVersion === EXTENSION_VERSION) {
+      this._pendingBrokerReloadVersion = "";
+      return;
+    }
+    this._pendingBrokerReloadVersion = brokerVersion;
     if (this.actions.activeCount > 0 || this.panelHub.hasVisiblePanel()) return;
     const key = "ag_auto_reloaded_broker_ver";
     const stored = await chrome.storage.local.get({ [key]: "" }).catch(() => ({}));
@@ -151,6 +156,8 @@ class ExtensionApplication {
     setInterval(() => {
       if (this.panelHub.hasVisiblePanel()) {
         this._reconcileBoundConversations().catch(() => {});
+      } else if (this._pendingBrokerReloadVersion) {
+        this._maybeAutoReloadForUpgradedBroker(this._pendingBrokerReloadVersion).catch(() => {});
       }
     }, 3500);
 
@@ -519,6 +526,12 @@ class ExtensionApplication {
         model: res.model || chosenModel,
       });
       this._scheduleTitleSync(binding.groupId, res.conversationId);
+    } else if (res?.conversationId && (res.model || chosenModel)) {
+      await this.tabGroups.syncConversationMetadata(
+        res.conversationId,
+        "",
+        res.model || chosenModel
+      );
     }
 
     return {

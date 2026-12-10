@@ -268,6 +268,7 @@ class ConversationSidePanel {
     this._boundGroupId = null;
     this._conversationId = "";
     this._activeModelId = "";
+    this._conversationModelOverride = "";
     this._activeDialogKey = "";
 
     /** @type {Array<{ id: string, label: string, family: string, variant: string }>} */
@@ -618,7 +619,7 @@ class ConversationSidePanel {
     });
 
     this._els.btnModelPicker.addEventListener("click", () => {
-      if (this._conversationId) return;
+      if (this._sending) return;
       if (this._popoverOpen && this._popoverMode === "model") {
         this._closeModelPopover();
       } else {
@@ -627,7 +628,7 @@ class ConversationSidePanel {
     });
 
     this._els.btnEffortPicker.addEventListener("click", () => {
-      if (this._conversationId) return;
+      if (this._sending) return;
       if (this._popoverOpen && this._popoverMode === "effort") {
         this._closeModelPopover();
       } else {
@@ -738,12 +739,20 @@ class ConversationSidePanel {
 
       this._renderModelTrigger();
       this._renderProjectOptions();
-      if (this._popoverOpen) {
-        this._renderModelPopoverContent();
-      }
     } catch {
       this._renderModelTrigger();
     }
+  }
+
+  _getEffectiveModelId() {
+    if (this._conversationId) {
+      return (
+        this._conversationModelOverride ||
+        this._activeModelId ||
+        this._selectedModelId
+      );
+    }
+    return this._selectedModelId;
   }
 
   _selectModelId(modelId) {
@@ -751,6 +760,9 @@ class ConversationSidePanel {
     if (!meta) return;
     this._selectedModelId = meta.id;
     this._hasExplicitUserModel = true;
+    if (this._conversationId) {
+      this._conversationModelOverride = meta.id;
+    }
     if (meta.family) {
       this._familySelectedVariant.set(meta.family, meta.id);
     }
@@ -772,7 +784,7 @@ class ConversationSidePanel {
 
   _selectFamily(famObj) {
     if (!famObj || !Array.isArray(famObj.variants) || famObj.variants.length === 0) return;
-    const currentMeta = this._modelById.get(this._selectedModelId) || null;
+    const currentMeta = this._modelById.get(this._getEffectiveModelId()) || null;
     const currentVariantLower = (currentMeta?.variant || "").toLowerCase();
 
     // Keep the user's current effort tier when available; otherwise fall back to remembered or family default (never XHigh)
@@ -803,10 +815,10 @@ class ConversationSidePanel {
    * Opens either the Model list (with 5h & weekly limits) or the compact Effort list.
    * @param {"model" | "effort"} mode
    */
-  _openModelPopover(mode = "model") {
+  async _openModelPopover(mode = "model") {
     if (this._families.length === 0) {
-      this.loadBootstrap(true);
-      return;
+      await this.loadBootstrap(true);
+      if (this._families.length === 0) return;
     }
     this._popoverOpen = true;
     this._popoverMode = mode;
@@ -861,7 +873,8 @@ class ConversationSidePanel {
 
   _renderModelPopoverContent() {
     const body = this._els.modelPopoverBody;
-    const currentMeta = this._modelById.get(this._selectedModelId) || null;
+    const effectiveModelId = this._getEffectiveModelId();
+    const currentMeta = this._modelById.get(effectiveModelId) || null;
 
     // Mode 1: Clean Compact Effort Popover (ONLY effort tiers, zero model repetition)
     if (this._popoverMode === "effort") {
@@ -875,7 +888,7 @@ class ConversationSidePanel {
         header.appendChild(titleSpan);
 
         const rows = famObj.variants.map((v) => {
-          const isSelected = v.id === this._selectedModelId;
+          const isSelected = v.id === effectiveModelId;
           const btn = document.createElement("button");
           btn.type = "button";
           btn.setAttribute("role", "option");
@@ -975,13 +988,10 @@ class ConversationSidePanel {
   }
 
   _renderModelTrigger() {
-    const hasConversation = Boolean(this._conversationId);
-    const modelIdToDisplay = hasConversation
-      ? this._activeModelId || this._selectedModelId
-      : this._selectedModelId;
+    const modelIdToDisplay = this._getEffectiveModelId();
     const meta = this._modelById.get(modelIdToDisplay);
     const famObj = meta ? this._families.find((f) => f.family === meta.family) : null;
-    const showEffortBtn = Boolean(meta?.variant && (!famObj || famObj.variants.length > 1 || hasConversation));
+    const showEffortBtn = Boolean(meta?.variant && (!famObj || famObj.variants.length > 1));
 
     if (meta) {
       this._els.modelTriggerFamily.textContent = meta.family || meta.label;
@@ -992,17 +1002,14 @@ class ConversationSidePanel {
     }
 
     this._els.btnEffortPicker.classList.toggle("hidden", !showEffortBtn);
-    this._els.btnModelPicker.classList.toggle("locked", hasConversation);
-    this._els.btnEffortPicker.classList.toggle("locked", hasConversation);
-    this._els.modelTriggerChevron.classList.toggle("hidden", hasConversation);
-    this._els.effortTriggerChevron.classList.toggle("hidden", hasConversation);
-
-    const lockHint = "Model is fixed once conversation starts. Open a new tab to pick another model.";
-    this._els.btnModelPicker.title = hasConversation ? lockHint : "Choose model";
-    this._els.btnEffortPicker.title = hasConversation ? lockHint : "Choose effort level";
-
-    if (hasConversation) {
-      this._closeModelPopover();
+    this._els.btnModelPicker.classList.remove("locked");
+    this._els.btnEffortPicker.classList.remove("locked");
+    this._els.modelTriggerChevron.classList.remove("hidden");
+    this._els.effortTriggerChevron.classList.remove("hidden");
+    this._els.btnModelPicker.title = "Choose model";
+    this._els.btnEffortPicker.title = "Choose effort level";
+    if (this._popoverOpen) {
+      this._renderModelPopoverContent();
     }
   }
 
@@ -1110,6 +1117,7 @@ class ConversationSidePanel {
         this._conversationId = grp.conversationId || "";
         if (switchedGroup) {
           this._activeModelId = grp.model || "";
+          this._conversationModelOverride = "";
           this._chatRunState = "RUN_STATE_IDLE";
           this._chatActiveStep = "";
           this._hasPendingAssistantCard = false;
@@ -1249,6 +1257,9 @@ class ConversationSidePanel {
       }
       if (detail.model) {
         this._activeModelId = detail.model;
+        if (this._conversationModelOverride && detail.model === this._conversationModelOverride) {
+          this._conversationModelOverride = "";
+        }
         this._renderModelTrigger();
       }
       this._chatRunState = detail.runState || "RUN_STATE_IDLE";
@@ -1704,13 +1715,14 @@ class ConversationSidePanel {
         }
       : null;
 
-    const chosenModel = wasNewChat
-      ? this._selectedModelId
-      : this._activeModelId || this._selectedModelId;
+    const chosenModel = this._getEffectiveModelId();
     const chosenProject = wasNewChat ? this._preferredProjectId : "";
 
-    if (wasNewChat && chosenModel) {
+    if (chosenModel) {
       this._activeModelId = chosenModel;
+      if (!wasNewChat) {
+        this._conversationModelOverride = chosenModel;
+      }
     }
 
     this._showConversationStage();

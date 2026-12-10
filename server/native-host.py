@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Antigravity Chrome Native Messaging Host, Kernel-Verified Local IPC Broker,
-and Local Antigravity Conversation Bridge (v3.7.6).
+and Local Antigravity Conversation Bridge (v3.7.7).
 
 Security Architecture (OWASP Top 10 Hardened, macOS + Linux + Windows):
 - Zero TCP listeners: Binds an atomic 0600 AF_UNIX socket (macOS/Linux) or current-user-DACL Named Pipe (Windows).
@@ -80,7 +80,7 @@ from platform_security import (  # noqa: E402
 if IS_WINDOWS:
     import msvcrt
 
-BROKER_VERSION = "3.7.6"
+BROKER_VERSION = "3.7.7"
 MAX_SOCKET_LINE_BYTES = 16 * 1024 * 1024
 MAX_CHROME_FRAME_BYTES = 64 * 1024 * 1024
 MAX_HOST_TO_CHROME_BYTES = 980_000
@@ -453,6 +453,7 @@ class AntigravityHubClient:
         self._models_cache: tuple[float, list[dict[str, str]]] = (0.0, [])
         self._effort_order_cache: tuple[float, list[str]] = (0.0, [])
         self._default_model_cache: tuple[float, str] = (0.0, "")
+        self._model_placeholders_cache: tuple[float, dict[str, str]] = (0.0, {})
         self._quota_cache: tuple[float, list[dict[str, Any]]] = (0.0, [])
         self._catalog_refreshing = False
         self._title_cache_lock = threading.Lock()
@@ -1167,6 +1168,7 @@ class AntigravityHubClient:
                 cascade = self._post_ls_rpc(hub, "GetCascadeModelConfigData", {})
                 models, effort_order = self.parse_ls_model_catalog(avail, cascade)
                 default_mid = self.resolve_ls_default_model_id(avail, cascade, models)
+                placeholders = LanguageServerModelCatalog.extract_model_placeholders(avail, cascade)
                 now = time.time()
                 with self._models_lock:
                     if models:
@@ -1175,6 +1177,8 @@ class AntigravityHubClient:
                         self._effort_order_cache = (now, effort_order)
                     if default_mid:
                         self._default_model_cache = (now, default_mid)
+                    if placeholders:
+                        self._model_placeholders_cache = (now, placeholders)
             except (OSError, ValueError, KeyError, TypeError):
                 return self._snapshot_models_and_effort()
         return self._snapshot_models_and_effort()
@@ -1192,6 +1196,19 @@ class AntigravityHubClient:
         self._refresh_ls_models_and_effort()
         with self._models_lock:
             return self._default_model_cache[1]
+
+    def get_model_placeholder(self, model_id: str) -> str:
+        clean = str(model_id or "").strip()
+        if not clean or not MODEL_ID_RE.match(clean):
+            return ""
+        now = time.time()
+        with self._models_lock:
+            cached_at, mapping = self._model_placeholders_cache
+            if mapping and (now - cached_at) < MODELS_CACHE_TTL_SECONDS and clean in mapping:
+                return mapping[clean]
+        self._refresh_ls_models_and_effort()
+        with self._models_lock:
+            return self._model_placeholders_cache[1].get(clean, "")
 
     def list_models(self, force_refresh: bool = False) -> list[dict[str, str]]:
         """Fetches the live model catalog from the verified local language_server without spawning CLI binaries."""
@@ -2130,6 +2147,51 @@ class AntigravityHubClient:
             ],
         }
 
+    def _send_followup_cascade_rpc(
+        self,
+        hub: dict[str, Any],
+        target_id: str,
+        composed: str,
+        model: str,
+        placeholder: str,
+        validated_attachments: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        saved_attachments = self._write_validated_attachments(target_id, validated_attachments)
+        links_block, instruction = self._format_attachment_prompt_blocks(saved_attachments)
+        full_prompt = "\n\n".join(p for p in (composed, links_block, instruction) if p)
+        payload: dict[str, Any] = {
+            "cascadeId": target_id,
+            "items": [{"text": full_prompt}],
+            "blocking": False,
+            "cascadeConfig": {
+                "plannerConfig": {
+                    "conversational": {"agenticMode": True},
+                    "requestedModel": {"model": placeholder},
+                }
+            },
+        }
+        try:
+            self._post_ls_rpc(hub, "SendUserCascadeMessage", payload)
+        except Exception:
+            for item in saved_attachments:
+                self._unlink_quiet(item.get("path") or "")
+            raise
+        return {
+            "conversationId": target_id,
+            "created": False,
+            "model": model,
+            "attachments": [
+                {
+                    "id": a["id"],
+                    "name": a["name"],
+                    "mimeType": a["mimeType"],
+                    "sizeBytes": a["sizeBytes"],
+                    "isImage": a["isImage"],
+                }
+                for a in saved_attachments
+            ],
+        }
+
     def send_prompt(self, params: dict[str, Any]) -> dict[str, Any]:
         hub = self._discover_verified_hub()
         if hub is None:
@@ -2199,6 +2261,19 @@ class AntigravityHubClient:
                 project_id,
                 validated_attachments,
             )
+
+        if run_state != "RUN_STATE_RUNNING":
+            effective_model = model if (model and MODEL_ID_RE.match(model)) else self.get_default_model_id()
+            placeholder = self.get_model_placeholder(effective_model) if effective_model else ""
+            if placeholder:
+                return self._send_followup_cascade_rpc(
+                    hub,
+                    target_id,
+                    composed,
+                    effective_model,
+                    placeholder,
+                    validated_attachments,
+                )
 
         if not os.path.isfile(self._agentapi_bin):
             raise RuntimeError("Antigravity agentapi binary not found")

@@ -98,6 +98,38 @@ class LanguageServerModelCatalog:
         return (models, effort_order)
 
     @classmethod
+    def extract_model_placeholders(
+        cls,
+        avail_payload: dict[str, Any],
+        cascade_payload: dict[str, Any],
+    ) -> dict[str, str]:
+        """Maps canonical model IDs (e.g. 'gemini-4-neon-high') to internal MODEL_PLACEHOLDER_* enums."""
+        avail_root = cls._extract_avail_root(avail_payload)
+        raw_models = avail_root.get("models") if isinstance(avail_root.get("models"), dict) else {}
+        by_placeholder = cls._build_placeholder_map(raw_models)
+
+        mapping: dict[str, str] = {}
+        for mid, info in raw_models.items():
+            if not isinstance(info, dict):
+                continue
+            ph = str(info.get("model") or "").strip()
+            clean_mid = str(mid).strip()
+            if clean_mid and ph and MODEL_ID_RE.match(clean_mid):
+                mapping[clean_mid] = ph
+
+        cascade_cfgs = cascade_payload.get("clientModelConfigs") if isinstance(cascade_payload, dict) else None
+        if isinstance(cascade_cfgs, list):
+            for cfg in cascade_cfgs:
+                if not isinstance(cfg, dict):
+                    continue
+                alias = cfg.get("modelOrAlias") if isinstance(cfg.get("modelOrAlias"), dict) else {}
+                ph = str(alias.get("model") or "").strip()
+                matched = by_placeholder.get(ph)
+                if matched is not None and MODEL_ID_RE.match(matched[0]):
+                    mapping[matched[0]] = ph
+        return mapping
+
+    @classmethod
     def resolve_ls_default_model_id(
         cls,
         avail_payload: dict[str, Any],

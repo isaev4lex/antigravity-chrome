@@ -1395,6 +1395,103 @@ class ServerSecurityTests(unittest.TestCase):
                 ],
             )
 
+    def test_mid_conversation_model_and_effort_switch_uses_send_user_cascade_message(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cid = "cccc1111-2222-3333-4444-555555555555"
+            tr_dir = os.path.join(tmp, "brain", cid, ".system_generated", "logs")
+            os.makedirs(tr_dir, exist_ok=True)
+            with open(os.path.join(tr_dir, "transcript.jsonl"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "USER_INPUT", "content": "turn 1"}) + "\n")
+                fh.write(
+                    json.dumps(
+                        {
+                            "type": "PLANNER_RESPONSE",
+                            "model": "gemini-4-neon-xhigh",
+                            "content": "done turn 1",
+                        }
+                    )
+                    + "\n"
+                )
+
+            client = nh.AntigravityHubClient(mock.MagicMock(), mock.MagicMock(), mock.MagicMock())
+            client._ag_dir = tmp
+            client._discover_verified_hub = lambda: {"pid": 321, "httpPort": 51205, "csrfToken": "tok"}
+            client._post_conversation_rpc = lambda _h, _m, _p: {"state": {"runState": "RUN_STATE_IDLE"}}
+
+            sent_cascade_msgs: list[dict] = []
+
+            def fake_ls_rpc(_hub: dict, method: str, payload: dict) -> dict:
+                if method == "GetAvailableModels":
+                    return {
+                        "response": {
+                            "defaultAgentModelId": "gemini-4-neon-high",
+                            "models": {
+                                "gemini-4-neon-xhigh": {
+                                    "displayName": "Gemini 4 Neon (XHigh)",
+                                    "model": "MODEL_PLACEHOLDER_M535",
+                                    "thinkingLevel": 100,
+                                },
+                                "gemini-4-neon-high": {
+                                    "displayName": "Gemini 4 Neon (High)",
+                                    "model": "MODEL_PLACEHOLDER_M532",
+                                    "thinkingLevel": 3,
+                                },
+                                "claude-opus-5-5-high": {
+                                    "displayName": "Claude Opus 5.5 (High)",
+                                    "model": "MODEL_PLACEHOLDER_M402",
+                                    "thinkingLevel": 3,
+                                },
+                            },
+                        }
+                    }
+                if method == "GetCascadeModelConfigData":
+                    return {
+                        "defaultOverrideModelConfig": {"modelOrAlias": {"model": "MODEL_PLACEHOLDER_M532"}},
+                        "clientModelConfigs": [
+                            {"label": "Gemini 4 Neon (High)", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M532"}},
+                            {"label": "Gemini 4 Neon (XHigh)", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M535"}},
+                            {"label": "Claude Opus 5.5 (High)", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M402"}},
+                        ],
+                    }
+                if method == "SendUserCascadeMessage":
+                    sent_cascade_msgs.append(payload)
+                    return {}
+                raise AssertionError(f"Unexpected LS RPC: {method}")
+
+            client._post_ls_rpc = fake_ls_rpc
+
+            # Switch effort mid-chat from XHigh -> High
+            res_high = client.send_prompt(
+                {
+                    "conversationId": cid,
+                    "text": "Continue on High effort",
+                    "model": "gemini-4-neon-high",
+                }
+            )
+            self.assertEqual(res_high["conversationId"], cid)
+            self.assertFalse(res_high["created"])
+            self.assertEqual(res_high["model"], "gemini-4-neon-high")
+            self.assertEqual(len(sent_cascade_msgs), 1)
+            self.assertEqual(
+                sent_cascade_msgs[0]["cascadeConfig"]["plannerConfig"]["requestedModel"],
+                {"model": "MODEL_PLACEHOLDER_M532"},
+            )
+
+            # Switch family mid-chat to Claude Opus 5.5 (High)
+            res_opus = client.send_prompt(
+                {
+                    "conversationId": cid,
+                    "text": "Now audit with Claude Opus",
+                    "model": "claude-opus-5-5-high",
+                }
+            )
+            self.assertEqual(res_opus["model"], "claude-opus-5-5-high")
+            self.assertEqual(len(sent_cascade_msgs), 2)
+            self.assertEqual(
+                sent_cascade_msgs[1]["cascadeConfig"]["plannerConfig"]["requestedModel"],
+                {"model": "MODEL_PLACEHOLDER_M402"},
+            )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
