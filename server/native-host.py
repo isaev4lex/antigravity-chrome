@@ -487,7 +487,7 @@ class AntigravityHubClient:
                 t.start()
             for t in threads:
                 t.join(timeout=8.0)
-        except Exception:
+        except RuntimeError:
             pass
         finally:
             with self._models_lock:
@@ -525,7 +525,7 @@ class AntigravityHubClient:
                     try:
                         out[k] = json.loads(stripped)
                         continue
-                    except Exception:
+                    except (json.JSONDecodeError, TypeError, ValueError):
                         pass
             out[k] = v
         return out
@@ -1578,7 +1578,7 @@ class AntigravityHubClient:
                 if self._is_conversation_not_found(exc):
                     self._cleanup_deleted_conversation(cid)
                     return {"id": cid, "deleted": True, "messages": []}
-            except Exception:
+            except (OSError, ValueError, KeyError, TypeError):
                 pass
 
         messages, active_step, detected_model = self._read_transcript_tail(
@@ -2251,7 +2251,7 @@ class AntigravityHubClient:
             if not not_found:
                 try:
                     self._post_conversation_rpc(hub, "DeleteConversation", {"conversationId": target_id})
-                except Exception:
+                except (OSError, ValueError, KeyError, TypeError):
                     pass
             self._cleanup_deleted_conversation(target_id)
             return self._start_new_conversation_rpc(
@@ -3032,7 +3032,7 @@ class NativeBridgeBroker:
         self._logger.write(f"Native broker v{BROKER_VERSION} listening on {self._sock_path}")
         try:
             self._chrome.send({"type": "broker_hello", "version": BROKER_VERSION})
-        except Exception:
+        except (OSError, ValueError):
             pass
 
         self._hub_client.warm_caches_async()
@@ -3317,7 +3317,7 @@ class NativeBridgeBroker:
                         "error": str(exc)[:2000],
                     }
                 )
-            except Exception:
+            except (OSError, ValueError):
                 pass
 
     def _chrome_read_loop(self) -> None:
