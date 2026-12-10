@@ -955,6 +955,32 @@ async function runTests() {
       "Conversation-wide detach must restore clean Tab Group chip title immediately"
     );
 
+    // Pre-infobar coordinate drift regression test: active foreground click by ref must attach debugger BEFORE AG_SCENE_RESOLVE_POINT
+    const infobarOrder = [];
+    const origEnsureAttached = fakeDebuggerPool.ensureAttached;
+    fakeDebuggerPool.attachedTabIds = [];
+    fakeDebuggerPool.ensureAttached = async (tid) => {
+      infobarOrder.push(`ensureAttached:${tid}`);
+      if (!fakeDebuggerPool.attachedTabIds.includes(tid)) {
+        fakeDebuggerPool.attachedTabIds.push(tid);
+      }
+    };
+    mockTabs.get(20).active = true;
+    sceneCalls.length = 0;
+    await controller.execute("click", { tabId: 20, ref: "ref_1" }, { conversationId: CONV_A });
+    const resolveIdx = sceneCalls.findIndex((c) => c.type === "AG_SCENE_RESOLVE_POINT");
+    assert.deepEqual(infobarOrder, ["ensureAttached:20"], "Active foreground click must attach debugger once before resolving rect");
+    assert.ok(resolveIdx >= 0, "AG_SCENE_RESOLVE_POINT must execute after debugger attach");
+
+    // Background inactive tab click must NEVER attach debugger
+    infobarOrder.length = 0;
+    fakeDebuggerPool.attachedTabIds = [];
+    mockTabs.get(20).active = false;
+    await controller.execute("click", { tabId: 20, ref: "ref_1" }, { conversationId: CONV_A });
+    assert.deepEqual(infobarOrder, [], "Background tab click must not attach debugger");
+    fakeDebuggerPool.ensureAttached = origEnsureAttached;
+    fakeDebuggerPool.attachedTabIds = [20];
+
     const hudSrc = fs.readFileSync(path.join(REPO_ROOT, "extension/content/hud.js"), "utf8");
     assert.equal(/mousemove/i.test(hudSrc), false);
     assert.ok(hudSrc.includes('matches(":hover")'));
@@ -1374,6 +1400,180 @@ async function runTests() {
     } finally {
       fs.rmSync(uploadTmp, { recursive: true, force: true });
     }
+  }
+
+  console.log("6. Testing SceneGraph Shadow DOM <slot> labels & opacity:0 custom radio/checkbox controls...");
+  {
+    const vm = await import("node:vm");
+    class FakeNode {
+      constructor() {
+        this.childNodes = [];
+        this.children = [];
+        this.parentElement = null;
+        this._rootNode = null;
+      }
+      getRootNode() {
+        return this._rootNode || fakeDoc;
+      }
+    }
+    class FakeText extends FakeNode {
+      constructor(text) {
+        super();
+        this.nodeType = 3;
+        this.textContent = text;
+      }
+    }
+    class FakeElement extends FakeNode {
+      constructor(tag, attrs = {}, rect = { left: 10, top: 10, width: 64, height: 36 }, style = {}) {
+        super();
+        this.nodeType = 1;
+        this.tagName = tag.toUpperCase();
+        this._attrs = new Map(Object.entries(attrs));
+        this.id = attrs.id || "";
+        this._rect = { ...rect, right: rect.left + rect.width, bottom: rect.top + rect.height };
+        this._style = { display: "block", visibility: "visible", opacity: "1", ...style };
+        this.shadowRoot = null;
+        this.isConnected = true;
+      }
+      getAttribute(k) { return this._attrs.has(k) ? String(this._attrs.get(k)) : null; }
+      hasAttribute(k) { return this._attrs.has(k); }
+      getBoundingClientRect() { return this._rect; }
+      closest() { return null; }
+      get textContent() {
+        return this.childNodes.map((c) => c.textContent || "").join("");
+      }
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (n) => {
+          for (const ch of n.children || []) {
+            if (sel === "slot" && ch instanceof FakeSlot) out.push(ch);
+            walk(ch);
+          }
+        };
+        walk(this);
+        return out;
+      }
+      append(...nodes) {
+        for (const n of nodes) {
+          n.parentElement = this;
+          n._rootNode = this._rootNode;
+          this.childNodes.push(n);
+          if (n instanceof FakeElement) this.children.push(n);
+        }
+      }
+    }
+    class FakeHTMLElement extends FakeElement {}
+    class FakeInput extends FakeHTMLElement {
+      constructor(attrs, rect, style) {
+        super("input", attrs, rect, style);
+        this.type = attrs.type || "text";
+        this.value = attrs.value ?? "on";
+        this.checked = Boolean(attrs.checked);
+      }
+    }
+    class FakeSlot extends FakeHTMLElement {
+      constructor(assigned) {
+        super("slot", {}, { left: 0, top: 0, width: 0, height: 0 }, { display: "contents" });
+        this._assigned = assigned;
+      }
+      assignedNodes() { return this._assigned; }
+    }
+    class FakeShadowRoot {
+      constructor(host) {
+        this.mode = "open";
+        this.host = host;
+        this.children = [];
+      }
+      querySelector() { return null; }
+      elementFromPoint() { return this.children[0] || null; }
+    }
+
+    const fakeBody = new FakeHTMLElement("body", {}, { left: 0, top: 0, width: 1440, height: 900 });
+    const mdRadio = new FakeHTMLElement("md-radio", { id: "h100-opt" }, { left: 630, top: 308, width: 20, height: 20 });
+    const radioSr = new FakeShadowRoot(mdRadio);
+    const hiddenRadio = new FakeInput(
+      { type: "radio", checked: true },
+      { left: 630, top: 308, width: 1, height: 1 },
+      { opacity: "0" }
+    );
+    hiddenRadio._rootNode = radioSr;
+    radioSr.children.push(hiddenRadio);
+    mdRadio.shadowRoot = radioSr;
+    const radioLabel = new FakeHTMLElement("label", { for: "h100-opt" }, { left: 660, top: 308, width: 90, height: 20 });
+    radioLabel.append(new FakeText("H100 GPU"));
+
+    const saveText = new FakeText("Save");
+    const mdBtn = new FakeHTMLElement("md-filled-button", {}, { left: 948, top: 608, width: 64, height: 36 });
+    mdBtn.append(saveText);
+    const btnSr = new FakeShadowRoot(mdBtn);
+    const innerBtn = new FakeHTMLElement("button", { id: "button" }, { left: 948, top: 608, width: 64, height: 36 });
+    innerBtn._rootNode = btnSr;
+    const slotEl = new FakeSlot([saveText]);
+    slotEl._rootNode = btnSr;
+    innerBtn.append(slotEl);
+    btnSr.children.push(innerBtn);
+    mdBtn.shadowRoot = btnSr;
+
+    fakeBody.append(mdRadio, radioLabel, mdBtn);
+    const fakeDoc = {
+      body: fakeBody,
+      documentElement: fakeBody,
+      title: "Runtime Dialog",
+      hidden: false,
+      querySelector(sel) {
+        if (sel === 'label[for="h100-opt"]') return radioLabel;
+        return null;
+      },
+      elementFromPoint(x) { return x < 800 ? mdRadio : mdBtn; },
+    };
+
+    const sceneCode = fs.readFileSync(path.join(REPO_ROOT, "extension/content/scene-graph.js"), "utf8");
+    const symKey = Symbol.for("com.antigravity.content.sceneGraph.v2");
+    const ctx = vm.createContext({
+      Symbol,
+      WeakRef,
+      WeakMap,
+      Map,
+      Set,
+      Element: FakeElement,
+      HTMLElement: FakeHTMLElement,
+      HTMLInputElement: FakeInput,
+      HTMLTextAreaElement: class extends FakeHTMLElement {},
+      HTMLSelectElement: class extends FakeHTMLElement {},
+      HTMLLabelElement: class extends FakeHTMLElement {},
+      HTMLSlotElement: FakeSlot,
+      HTMLButtonElement: class extends FakeHTMLElement {},
+      HTMLAnchorElement: class extends FakeHTMLElement {},
+      HTMLIFrameElement: class extends FakeHTMLElement {},
+      SVGElement: class extends FakeElement {},
+      ShadowRoot: FakeShadowRoot,
+      Document: Object,
+      Node: { TEXT_NODE: 3 },
+      CSS: { escape: (s) => String(s) },
+      getComputedStyle: (el) => el._style,
+      document: fakeDoc,
+      location: { href: "https://console.example.com/" },
+      innerWidth: 1440,
+      innerHeight: 900,
+      chrome: { runtime: { id: "ext1", onMessage: { addListener() {}, removeListener() {} } } },
+    });
+    vm.runInContext(sceneCode, ctx);
+    const sceneEngine = vm.runInContext("globalThis[Symbol.for('com.antigravity.content.sceneGraph.v2')]", ctx);
+
+    const snap = sceneEngine.snapshot({ filter: "interactive" });
+    assert.match(snap.tree, /radio "H100 GPU" \[ref_\d+\] \(checked\)/, "Shadow DOM opacity:0 radio must appear with host label");
+    assert.match(snap.tree, /button "Save" \[ref_\d+\]/, "Shadow DOM <slot> button must expose projected 'Save' label");
+
+    const foundSave = sceneEngine.query({ query: "Save", role: "button" });
+    assert.equal(foundSave.matches.length, 1);
+    assert.equal(foundSave.matches[0].label, "Save");
+
+    const foundRadio = sceneEngine.query({ query: "H100 GPU", role: "radio" });
+    assert.equal(foundRadio.matches.length, 1);
+    const radioPt = sceneEngine.resolvePoint({ ref: foundRadio.matches[0].ref });
+    assert.equal(radioPt.width, 20, "Visually-hidden radio must resolve Shadow host's 20x20 bounding box");
+    assert.equal(radioPt.height, 20);
   }
 
   console.log("ALL_EXTENSION_AND_MCP_SECURITY_TESTS_PASSED");

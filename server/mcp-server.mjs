@@ -22,7 +22,7 @@ import path from "node:path";
 import url from "node:url";
 import { UploadFileGuard } from "./upload-file-guard.mjs";
 
-const SERVER_VERSION = "3.7.4";
+const SERVER_VERSION = "3.7.5";
 const RUNTIME_DIR = path.join(os.homedir(), ".gemini", "chrome-bridge");
 
 function resolveDefaultSocketEndpoint(homeDir = os.homedir(), platform = process.platform) {

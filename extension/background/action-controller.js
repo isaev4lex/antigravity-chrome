@@ -337,7 +337,7 @@ export class BrowserActionController {
         return await this._actionWaitFor(params, caller, reportContext);
       case "move_cursor": {
         const tab = await this._requireAccessibleTab(params.tabId, caller, reportContext);
-        const target = await this._resolvePoint(tab.id, params);
+        const target = await this._resolvePoint(tab.id, params, { forCdpInput: Boolean(tab.active) });
         checkCancelled();
         await this._moveHumanMouse(tab.id, target, `Moving to ${target.label || "target"}`, 0, checkCancelled);
         this._scheduleHudIdle(tab.id);
@@ -844,7 +844,7 @@ export class BrowserActionController {
   async _actionClick(params, caller, checkCancelled, reportContext) {
     const tab = await this._requireAccessibleTab(params.tabId, caller, reportContext);
     await this._markTabAutomating(tab, caller);
-    const target = await this._resolvePoint(tab.id, params);
+    const target = await this._resolvePoint(tab.id, params, { forCdpInput: Boolean(tab.active) });
     const button = params.button === "right" || params.button === "middle" ? params.button : "left";
     const clickCount = Math.min(Math.max(Number(params.clickCount) || 1, 1), 3);
     const verb =
@@ -880,19 +880,28 @@ export class BrowserActionController {
 
   async _actionDrag(params, caller, checkCancelled, reportContext) {
     const tab = await this._requireAccessibleTab(params.tabId, caller, reportContext);
-    const from = await this._resolvePoint(tab.id, {
-      ref: params.fromRef,
-      selector: params.fromSelector,
-      x: params.fromX,
-      y: params.fromY,
-    });
-    const to = await this._resolvePoint(tab.id, {
-      ref: params.toRef,
-      selector: params.toSelector,
-      x: params.toX,
-      y: params.toY,
-      scrollIntoView: false,
-    });
+    const forCdp = Boolean(tab.active);
+    const from = await this._resolvePoint(
+      tab.id,
+      {
+        ref: params.fromRef,
+        selector: params.fromSelector,
+        x: params.fromX,
+        y: params.fromY,
+      },
+      { forCdpInput: forCdp }
+    );
+    const to = await this._resolvePoint(
+      tab.id,
+      {
+        ref: params.toRef,
+        selector: params.toSelector,
+        x: params.toX,
+        y: params.toY,
+        scrollIntoView: false,
+      },
+      { forCdpInput: forCdp }
+    );
     const isHidden = Boolean(from.documentHidden || to.documentHidden);
 
     checkCancelled();
@@ -1030,7 +1039,7 @@ export class BrowserActionController {
     let isSensitive = Boolean(params.redact);
     let target = null;
     if (params.ref || params.selector) {
-      target = await this._resolvePoint(tab.id, params);
+      target = await this._resolvePoint(tab.id, params, { forCdpInput: Boolean(tab.active) });
       isSensitive = isSensitive || Boolean(target.sensitive);
     }
 
@@ -1594,9 +1603,27 @@ export class BrowserActionController {
     return resp.result;
   }
 
-  async _resolvePoint(tabId, params) {
+  async _resolvePoint(tabId, params, options = {}) {
     await this._injector.ensureReady(tabId);
     const hasCoords = typeof params.x === "number" && typeof params.y === "number";
+    if (options.forCdpInput && (params.ref || params.selector)) {
+      const alreadyAttached =
+        Array.isArray(this._debugger?.attachedTabIds) &&
+        this._debugger.attachedTabIds.includes(tabId);
+      if (!alreadyAttached && typeof this._debugger?.ensureAttached === "function") {
+        const attachedNow = await this._debugger.ensureAttached(tabId).then(
+          () => true,
+          (err) => {
+            if (isExtensionSubframeBlock(err)) return false;
+            throw err;
+          }
+        );
+        if (attachedNow) {
+          this._debugger.scheduleIdleDetach?.(tabId);
+          await sleep(45);
+        }
+      }
+    }
     if (params.ref || params.selector || hasCoords) {
       const resp = await chrome.tabs
         .sendMessage(

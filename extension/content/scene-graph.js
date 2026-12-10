@@ -276,21 +276,88 @@
      * @param {Element} el
      * @returns {boolean}
      */
+    static isCheckableInput(el) {
+      if (!(el instanceof Element) || el.tagName?.toLowerCase() !== "input") return false;
+      const t = (el.getAttribute("type") || "").toLowerCase();
+      return t === "radio" || t === "checkbox";
+    }
+
+    static getCheckableVisualAnchor(el) {
+      if (!ElementSemantics.isCheckableInput(el)) return null;
+      if (el.hasAttribute("hidden") || (el instanceof HTMLElement && el.inert)) return null;
+      const st = getComputedStyle(el);
+      if (st.display === "none" || st.visibility === "hidden") return null;
+      const rootNode = el.getRootNode?.();
+      const candidates = [];
+      if (typeof ShadowRoot !== "undefined" && rootNode instanceof ShadowRoot && rootNode.host instanceof Element) {
+        candidates.push(rootNode.host);
+      }
+      const labelWrap = el.closest?.("label");
+      if (labelWrap) candidates.push(labelWrap);
+      if (el.parentElement) candidates.push(el.parentElement);
+      for (const cand of candidates) {
+        if (cand.hasAttribute("hidden") || (cand instanceof HTMLElement && cand.inert)) continue;
+        const cst = getComputedStyle(cand);
+        if (cst.display === "none" || cst.visibility === "hidden" || Number(cst.opacity) === 0) continue;
+        const r = cand.getBoundingClientRect();
+        if (r.width > 2 && r.height > 2 && r.width <= 600 && r.height <= 160) return cand;
+      }
+      return null;
+    }
+
+    static extractSlotAwareText(el) {
+      if (!(el instanceof Element)) return "";
+      if (!el.querySelector?.("slot") && !(typeof HTMLSlotElement !== "undefined" && el instanceof HTMLSlotElement)) {
+        return el.textContent || "";
+      }
+      const parts = [];
+      const walk = (node) => {
+        if (!node) return;
+        if (node.nodeType === 3) {
+          if (node.textContent) parts.push(node.textContent);
+          return;
+        }
+        if (typeof HTMLSlotElement !== "undefined" && node instanceof HTMLSlotElement) {
+          const assigned = node.assignedNodes?.({ flatten: true }) || [];
+          if (assigned.length > 0) {
+            for (const a of assigned) walk(a);
+            return;
+          }
+        }
+        if (node.childNodes) {
+          for (const child of node.childNodes) walk(child);
+        }
+      };
+      walk(el);
+      return parts.join(" ");
+    }
+
     static isSubtreeDead(el) {
       if (!(el instanceof Element)) return true;
       if (el.hasAttribute("hidden")) return true;
       if (el instanceof HTMLElement && el.inert) return true;
       const st = getComputedStyle(el);
-      return st.display === "none" || Number(st.opacity) === 0;
+      if (st.display === "none") return true;
+      if (Number(st.opacity) === 0) {
+        return !ElementSemantics.getCheckableVisualAnchor(el);
+      }
+      return false;
     }
 
     /**
-     * Computes an effective bounding client rect even for `display: contents` wrappers.
+     * Computes an effective bounding client rect even for `display: contents` wrappers
+     * and visually-hidden Shadow DOM / custom radio & checkbox inputs.
      * @param {Element} el
      * @returns {DOMRect}
      */
     static getEffectiveRect(el) {
       const rect = el.getBoundingClientRect();
+      if (ElementSemantics.isCheckableInput(el)) {
+        if (rect.width <= 2 || rect.height <= 2 || Number(getComputedStyle(el).opacity) === 0) {
+          const anchor = ElementSemantics.getCheckableVisualAnchor(el);
+          if (anchor) return anchor.getBoundingClientRect();
+        }
+      }
       if (rect.width > 0 && rect.height > 0) return rect;
       if (getComputedStyle(el).display === "contents") {
         const kids = ElementSemantics.childElementsWithShadow(el);
@@ -309,7 +376,10 @@
     static isVisible(el) {
       if (!(el instanceof Element)) return false;
       const st = getComputedStyle(el);
-      if (st.display === "none" || st.visibility === "hidden" || Number(st.opacity) === 0) {
+      if (st.display === "none" || st.visibility === "hidden") {
+        return false;
+      }
+      if (Number(st.opacity) === 0 && !ElementSemantics.getCheckableVisualAnchor(el)) {
         return false;
       }
       const rect = ElementSemantics.getEffectiveRect(el);
@@ -449,6 +519,31 @@
         if (cloneText) return cloneText;
       }
 
+      const rootForHost = el.getRootNode?.();
+      if (typeof ShadowRoot !== "undefined" && rootForHost instanceof ShadowRoot && rootForHost.host instanceof Element) {
+        const host = rootForHost.host;
+        const hostAria = host.getAttribute("aria-label");
+        if (hostAria && hostAria.trim()) {
+          return TextNormalizer.compact(hostAria, 110);
+        }
+        if (host.id) {
+          try {
+            const hostRoot = host.getRootNode?.();
+            const hostScope = typeof ShadowRoot !== "undefined" && hostRoot instanceof ShadowRoot ? hostRoot : document;
+            const hostAssoc =
+              hostScope.querySelector?.(`label[for="${CSS.escape(host.id)}"]`) ||
+              document.querySelector?.(`label[for="${CSS.escape(host.id)}"]`);
+            if (hostAssoc?.textContent?.trim()) {
+              return TextNormalizer.compact(hostAssoc.textContent, 110);
+            }
+          } catch {}
+        }
+        const hostLabel = host.closest?.("label");
+        if (hostLabel && hostLabel.textContent?.trim()) {
+          return TextNormalizer.compact(hostLabel.textContent, 110);
+        }
+      }
+
       const tag = el.tagName.toLowerCase();
       if (tag === "input" || tag === "textarea" || tag === "select") {
         if (ElementSemantics.isSensitive(el)) {
@@ -459,7 +554,12 @@
         if (placeholder && placeholder.trim()) {
           return TextNormalizer.compact(placeholder, 100);
         }
-        if ("value" in el && typeof el.value === "string" && el.value.trim()) {
+        if (
+          "value" in el &&
+          typeof el.value === "string" &&
+          el.value.trim() &&
+          !(ElementSemantics.isCheckableInput(el) && el.value.trim().toLowerCase() === "on")
+        ) {
           return TextNormalizer.compact(el.value, 80);
         }
       }
@@ -480,12 +580,12 @@
       }
 
       if (tag === "button" || tag === "a" || /^h[1-6]$/.test(tag) || tag === "option" || tag === "summary") {
-        return TextNormalizer.compact(el.textContent || "", 110);
+        return TextNormalizer.compact(ElementSemantics.extractSlotAwareText(el), 110);
       }
 
       const computedRole = ElementSemantics.computeRole(el);
       if (INTERACTIVE_ARIA_ROLES.has(computedRole) && !ElementSemantics.isSensitive(el)) {
-        const rawText = el.textContent || "";
+        const rawText = ElementSemantics.extractSlotAwareText(el);
         if (rawText.length > 0 && rawText.length <= 600) {
           return TextNormalizer.compact(rawText, 110);
         }
@@ -951,7 +1051,7 @@
             label ||
             (ElementSemantics.isSensitive(el)
               ? "[redacted]"
-              : TextNormalizer.compact(el.textContent || "", 80)),
+              : TextNormalizer.compact(ElementSemantics.extractSlotAwareText(el), 80)),
           testId: testId || undefined,
           sensitive: ElementSemantics.isSensitive(el),
           inViewport,
@@ -1100,7 +1200,7 @@
       const role = ElementSemantics.computeRole(el);
       const label =
         ElementSemantics.computeAccessibleName(el) ||
-        (sensitive ? "[redacted]" : TextNormalizer.compact(el.textContent || "", 60)) ||
+        (sensitive ? "[redacted]" : TextNormalizer.compact(ElementSemantics.extractSlotAwareText(el), 60)) ||
         el.tagName.toLowerCase();
 
       return {
