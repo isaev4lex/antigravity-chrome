@@ -4,7 +4,7 @@
  * @license Apache-2.0
  */
 
-export const EXTENSION_VERSION = "3.7.7";
+export const EXTENSION_VERSION = "3.7.8";
 export const NATIVE_HOST_ID = "com.local.chromebridge";
 export const KEEPALIVE_ALARM_NAME = "ag_native_keepalive";
 
@@ -17,6 +17,7 @@ export const TAB_GROUP_DEFAULTS = Object.freeze({
 
 export const LIMITS = Object.freeze({
   IDLE_DEBUGGER_DETACH_MS: 6000,
+  EMULATION_DEBUGGER_DETACH_MS: 180_000,
   IDLE_HUD_DECAY_MS: 18_000,
   MAX_ACTIVITY_ENTRIES: 80,
   MAX_CONSOLE_ENTRIES_PER_TAB: 120,

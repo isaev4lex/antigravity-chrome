@@ -34,6 +34,8 @@ export class DebuggerSessionPool {
     this._consoleBuffers = new Map();
     /** @type {Map<number, { type: string, message: string, defaultPrompt: string, url: string, ts: number }>} */
     this._openDialogs = new Map();
+    /** @type {Map<number, { deviceMetrics?: Record<string, any>, userAgent?: Record<string, any>, touch?: Record<string, any> }>} */
+    this._emulationOverrides = new Map();
 
     chrome.debugger.onDetach.addListener((source) => {
       if (source.tabId != null) {
@@ -121,8 +123,61 @@ export class DebuggerSessionPool {
           chrome.debugger.sendCommand({ tabId }, "Runtime.enable", {}),
           chrome.debugger.sendCommand({ tabId }, "Page.enable", {}),
         ]);
+        await this._reapplyStoredEmulation(tabId);
       }
     });
+  }
+
+  hasActiveEmulation(tabId) {
+    const entry = this._emulationOverrides.get(tabId);
+    return Boolean(entry && (entry.deviceMetrics || entry.userAgent || entry.touch));
+  }
+
+  async _reapplyStoredEmulation(tabId) {
+    const entry = this._emulationOverrides.get(tabId);
+    if (!entry) return;
+    const tasks = [];
+    if (entry.deviceMetrics) {
+      tasks.push(chrome.debugger.sendCommand({ tabId }, "Emulation.setDeviceMetricsOverride", entry.deviceMetrics));
+    }
+    if (entry.userAgent) {
+      tasks.push(chrome.debugger.sendCommand({ tabId }, "Emulation.setUserAgentOverride", entry.userAgent));
+    }
+    if (entry.touch) {
+      tasks.push(chrome.debugger.sendCommand({ tabId }, "Emulation.setTouchEmulationEnabled", entry.touch));
+    }
+    if (tasks.length > 0) {
+      await Promise.allSettled(tasks);
+    }
+  }
+
+  _recordEmulationCommand(tabId, method, params) {
+    if (!method.startsWith("Emulation.")) return;
+    const cur = this._emulationOverrides.get(tabId) || {};
+    if (method === "Emulation.setDeviceMetricsOverride") {
+      cur.deviceMetrics = { ...params };
+    } else if (method === "Emulation.clearDeviceMetricsOverride") {
+      delete cur.deviceMetrics;
+    } else if (method === "Emulation.setUserAgentOverride") {
+      if (params && String(params.userAgent || "").length > 0) {
+        cur.userAgent = { ...params };
+      } else {
+        delete cur.userAgent;
+      }
+    } else if (method === "Emulation.setTouchEmulationEnabled") {
+      if (params && params.enabled) {
+        cur.touch = { ...params };
+      } else {
+        delete cur.touch;
+      }
+    } else {
+      return;
+    }
+    if (cur.deviceMetrics || cur.userAgent || cur.touch) {
+      this._emulationOverrides.set(tabId, cur);
+    } else {
+      this._emulationOverrides.delete(tabId);
+    }
   }
 
   /**
@@ -141,17 +196,18 @@ export class DebuggerSessionPool {
     let timer = null;
     try {
       const cmdPromise = chrome.debugger.sendCommand({ tabId }, method, params);
-      if (!(timeoutMs > 0)) {
-        return await cmdPromise;
-      }
-      return await Promise.race([
-        cmdPromise,
-        new Promise((_, reject) => {
-          timer = setTimeout(() => {
-            reject(new Error(`CDP "${method}" timed out after ${timeoutMs}ms`));
-          }, timeoutMs);
-        }),
-      ]);
+      const out = !(timeoutMs > 0)
+        ? await cmdPromise
+        : await Promise.race([
+            cmdPromise,
+            new Promise((_, reject) => {
+              timer = setTimeout(() => {
+                reject(new Error(`CDP "${method}" timed out after ${timeoutMs}ms`));
+              }, timeoutMs);
+            }),
+          ]);
+      this._recordEmulationCommand(tabId, method, params);
+      return out;
     } finally {
       if (timer) clearTimeout(timer);
       this.scheduleIdleDetach(tabId);
@@ -168,6 +224,9 @@ export class DebuggerSessionPool {
     if (!this._settings.snapshot().autoDetachDebugger) return;
     if (!this._attachedTabs.has(tabId)) return;
 
+    const detachDelayMs = this.hasActiveEmulation(tabId)
+      ? LIMITS.EMULATION_DEBUGGER_DETACH_MS || 180_000
+      : LIMITS.IDLE_DEBUGGER_DETACH_MS;
     const timer = setTimeout(() => {
       this._idleTimers.delete(tabId);
       if (!this._attachedTabs.has(tabId)) return;
@@ -176,7 +235,7 @@ export class DebuggerSessionPool {
         return;
       }
       this.detach(tabId).catch(() => {});
-    }, LIMITS.IDLE_DEBUGGER_DETACH_MS);
+    }, detachDelayMs);
 
     this._idleTimers.set(tabId, timer);
   }
@@ -188,6 +247,7 @@ export class DebuggerSessionPool {
   async detach(tabId) {
     await this._attachMutex.runExclusive(tabId, async () => {
       const wasAttached = this._attachedTabs.has(tabId);
+      this._emulationOverrides.delete(tabId);
       this._cleanupTabState(tabId, false);
       if (wasAttached) {
         try {
@@ -329,6 +389,7 @@ export class DebuggerSessionPool {
     this._openDialogs.delete(tabId);
     if (removeConsole) {
       this._consoleBuffers.delete(tabId);
+      this._emulationOverrides.delete(tabId);
     }
   }
 }

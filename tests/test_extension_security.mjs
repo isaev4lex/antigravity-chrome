@@ -1660,6 +1660,51 @@ async function runTests() {
     await p1;
     await expectRejects(() => p2, /CANCELLED|cancelled by Stop/, "Queued tab action must abort immediately on Stop");
     assert.equal(secondActionRan, false, "Queued action after Stop must never dispatch CDP commands");
+
+    // Verify DebuggerSessionPool preserves Emulation.setDeviceMetricsOverride across multi-turn pauses & external re-attaches
+    let onDetachCb = null;
+    const sentCdp = [];
+    const origChrome = globalThis.chrome;
+    globalThis.chrome = {
+      debugger: {
+        onDetach: { addListener(fn) { onDetachCb = fn; } },
+        onEvent: { addListener() {} },
+        async attach() {},
+        async detach() {},
+        async sendCommand(target, method, cdpParams) {
+          sentCdp.push({ tabId: target.tabId, method, params: cdpParams });
+          return { data: "iVBORw0KGgo=" };
+        },
+      },
+      tabs: { onRemoved: { addListener() {} } },
+    };
+    try {
+      const emuPool = new DebuggerSessionPool({
+        settings: { snapshot: () => ({ autoDetachDebugger: true }) },
+        isBusy: () => false,
+        onChange: () => {},
+        isTabAllowed: async () => true,
+      });
+      await emuPool.send(42, "Emulation.setDeviceMetricsOverride", {
+        width: 390,
+        height: 844,
+        deviceScaleFactor: 2,
+        mobile: true,
+      });
+      assert.equal(emuPool.hasActiveEmulation(42), true, "Mobile viewport override must mark active emulation");
+      onDetachCb?.({ tabId: 42 });
+      sentCdp.length = 0;
+      await emuPool.send(42, "Page.captureScreenshot", { format: "png" });
+      const emuIdx = sentCdp.findIndex((c) => c.method === "Emulation.setDeviceMetricsOverride");
+      const shotIdx = sentCdp.findIndex((c) => c.method === "Page.captureScreenshot");
+      assert.ok(emuIdx >= 0 && emuIdx < shotIdx, "Re-attach must restore 390x844 mobile viewport BEFORE screenshot");
+      assert.equal(sentCdp[emuIdx].params.width, 390);
+      await emuPool.send(42, "Emulation.clearDeviceMetricsOverride", {});
+      assert.equal(emuPool.hasActiveEmulation(42), false, "clearDeviceMetricsOverride must release emulation lease");
+      await emuPool.detach(42);
+    } finally {
+      globalThis.chrome = origChrome;
+    }
   }
 
   console.log("ALL_EXTENSION_AND_MCP_SECURITY_TESTS_PASSED");
