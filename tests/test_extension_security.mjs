@@ -1093,6 +1093,38 @@ async function runTests() {
     assert.equal(written.at(-1)?.result?.isError, true);
     assert.match(written.at(-1)?.result?.content?.[0]?.text || "", /does not match savePath/);
 
+    const validPngPath = path.join(os.tmpdir(), `ag_shot_${process.pid}.png`);
+    try {
+      written.length = 0;
+      await srv._dispatchRpc({
+        jsonrpc: "2.0",
+        id: 102,
+        method: "tools/call",
+        params: {
+          name: "chrome_screenshot",
+          arguments: { tabId: 20, format: "png", savePath: validPngPath },
+        },
+      });
+      const savedBlocks = written.at(-1)?.result?.content || [];
+      assert.equal(savedBlocks.length, 1);
+      assert.equal(savedBlocks[0]?.type, "text");
+      assert.match(savedBlocks[0]?.text || "", /Saved screenshot to /);
+
+      written.length = 0;
+      await srv._dispatchRpc({
+        jsonrpc: "2.0",
+        id: 103,
+        method: "tools/call",
+        params: { name: "chrome_screenshot", arguments: { tabId: 20 } },
+      });
+      const inlineBlocks = written.at(-1)?.result?.content || [];
+      assert.equal(inlineBlocks[0]?.type, "image");
+    } finally {
+      try {
+        fs.unlinkSync(validPngPath);
+      } catch {}
+    }
+
     // Backward-compatible chrome_open_tabs fan-out when live extension Service Worker has not reloaded yet
     written.length = 0;
     const legacySrv = new McpStdioServer(

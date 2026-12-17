@@ -22,7 +22,7 @@ import path from "node:path";
 import url from "node:url";
 import { UploadFileGuard } from "./upload-file-guard.mjs";
 
-const SERVER_VERSION = "3.7.8";
+const SERVER_VERSION = "3.7.9";
 const RUNTIME_DIR = path.join(os.homedir(), ".gemini", "chrome-bridge");
 
 function resolveDefaultSocketEndpoint(homeDir = os.homedir(), platform = process.platform) {
@@ -1264,7 +1264,6 @@ class McpStdioServer {
 
       if (toolName === "chrome_screenshot" && res?.dataBase64) {
         const mimeType = res.mimeType || "image/jpeg";
-        const content = [{ type: "image", data: res.dataBase64, mimeType }];
         if (savePath) {
           const expectedMime =
             ScreenshotFileGuard.inferFormatFromSavePath(savePath) === "png"
@@ -1274,10 +1273,19 @@ class McpStdioServer {
             throw new Error(`Captured screenshot MIME (${mimeType}) did not match savePath (${expectedMime})`);
           }
           const writtenPath = ScreenshotFileGuard.writeSafe(savePath, res.dataBase64);
-          content.push({ type: "text", text: `Saved screenshot to ${writtenPath} (${mimeType})` });
-        } else {
-          content.push({ type: "text", text: `Captured screenshot (${mimeType})` });
+          this._writeRpc({
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [{ type: "text", text: `Saved screenshot to ${writtenPath} (${mimeType})` }],
+            },
+          });
+          return;
         }
+        const content = [
+          { type: "image", data: res.dataBase64, mimeType },
+          { type: "text", text: `Captured screenshot (${mimeType})` },
+        ];
         this._writeRpc({ jsonrpc: "2.0", id, result: { content } });
         return;
       }
