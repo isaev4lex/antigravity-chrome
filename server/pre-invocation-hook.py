@@ -88,6 +88,7 @@ STRING_ARG_KEYS: frozenset[str] = frozenset(
         "ToolName",
         "button",
         "expression",
+        "expressionFile",
         "filePath",
         "filter",
         "format",

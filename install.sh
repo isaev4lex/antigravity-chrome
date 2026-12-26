@@ -181,7 +181,7 @@ mcp_cfg = {
             "command": node_bin,
             "args": ["${PLUGIN_ROOT}/server/mcp-server.mjs"],
             "env": {
-                "AG_CHROME_BRIDGE_VERSION": "3.8.0",
+                "AG_CHROME_BRIDGE_VERSION": "3.9.0",
                 "NODE_OPTIONS": "",
             },
         }
@@ -323,6 +323,6 @@ for hf in sorted(glob.glob(os.path.join(daemon_dir, "hub_*.json")), key=os.path.
         continue
 PY
 
-echo "Installed Antigravity for Chrome v3.8.0 at: ${PLUGIN_DIR}"
+echo "Installed Antigravity for Chrome v3.9.0 at: ${PLUGIN_DIR}"
 echo "Load unpacked extension in chrome://extensions from:"
 echo "  ${PLUGIN_DIR}/extension"

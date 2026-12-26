@@ -20,10 +20,10 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import url from "node:url";
-import { EphemeralScreenshotReaper, ScreenshotFileGuard } from "./screenshot-file-guard.mjs";
+import { EphemeralScreenshotReaper, EvalScriptGuard, ScreenshotFileGuard } from "./screenshot-file-guard.mjs";
 import { UploadFileGuard } from "./upload-file-guard.mjs";
 
-const SERVER_VERSION = "3.8.0";
+const SERVER_VERSION = "3.9.0";
 const RUNTIME_DIR = path.join(os.homedir(), ".gemini", "chrome-bridge");
 
 function resolveDefaultSocketEndpoint(homeDir = os.homedir(), platform = process.platform) {
@@ -812,16 +812,21 @@ const TOOL_DEFINITIONS = [
     action: "eval",
     untrustedPageData: true,
     description:
-      "Evaluate JavaScript inside a Chrome tab via extension CDP (bypasses strict page CSP; awaits Promises).",
+      "Evaluate JavaScript inside a Chrome tab via extension CDP (bypasses strict page CSP; awaits Promises; pass expressionFile for local .js/.mjs scripts with zero token overhead).",
     inputSchema: {
       type: "object",
       properties: {
         tabId: { type: "integer", description: "Target Chrome tabId" },
         expression: { type: "string", description: "JavaScript expression to evaluate" },
+        expressionFile: {
+          type: "string",
+          description:
+            "Optional local .js/.mjs file path to evaluate directly in the tab with zero token paste overhead (e.g. audit_dom_geometry.js)",
+        },
         awaitPromise: { type: "boolean", description: "Await Promise result (default true)" },
         frameUrlIncludes: { type: "string", description: "Optional iframe URL substring" },
       },
-      required: ["tabId", "expression"],
+      required: ["tabId"],
       additionalProperties: false,
     },
   },
@@ -1033,7 +1038,7 @@ class McpStdioServer {
     }
 
     try {
-      const validatedArgs = SchemaGuard.validate(spec.inputSchema, params?.arguments || {});
+      let validatedArgs = SchemaGuard.validate(spec.inputSchema, params?.arguments || {});
       const callMeta = {
         mcpCallId: crypto.randomUUID(),
         mcpToolName: toolName,
@@ -1042,14 +1047,10 @@ class McpStdioServer {
       const savePath = validatedArgs.savePath;
       delete validatedArgs.savePath;
 
-      if (toolName === "chrome_screenshot" && savePath) {
-        const expectedFormat = ScreenshotFileGuard.inferFormatFromSavePath(savePath);
-        if (validatedArgs.format && validatedArgs.format !== expectedFormat) {
-          throw new Error(
-            `Screenshot format "${validatedArgs.format}" does not match savePath extension (expected "${expectedFormat}")`
-          );
-        }
-        validatedArgs.format = expectedFormat;
+      if (toolName === "chrome_eval") {
+        validatedArgs = EvalScriptGuard.resolveEvalExpression(validatedArgs);
+      } else if (toolName === "chrome_screenshot" && savePath) {
+        ScreenshotFileGuard.prepareScreenshotArgs(validatedArgs, savePath);
       }
 
       const timeoutMs =
@@ -1123,30 +1124,7 @@ class McpStdioServer {
       }
 
       if (toolName === "chrome_screenshot" && res?.dataBase64) {
-        const mimeType = res.mimeType || "image/jpeg";
-        if (savePath) {
-          const expectedMime =
-            ScreenshotFileGuard.inferFormatFromSavePath(savePath) === "png"
-              ? "image/png"
-              : "image/jpeg";
-          if (mimeType !== expectedMime) {
-            throw new Error(`Captured screenshot MIME (${mimeType}) did not match savePath (${expectedMime})`);
-          }
-          const writtenPath = ScreenshotFileGuard.writeSafe(savePath, res.dataBase64);
-          EphemeralScreenshotReaper.scheduleSweep();
-          this._writeRpc({
-            jsonrpc: "2.0",
-            id,
-            result: {
-              content: [{ type: "text", text: `Saved screenshot to ${writtenPath} (${mimeType})` }],
-            },
-          });
-          return;
-        }
-        const content = [
-          { type: "image", data: res.dataBase64, mimeType },
-          { type: "text", text: `Captured screenshot (${mimeType})` },
-        ];
+        const content = ScreenshotFileGuard.buildScreenshotContent(res, savePath);
         this._writeRpc({ jsonrpc: "2.0", id, result: { content } });
         return;
       }
@@ -1178,6 +1156,7 @@ class McpStdioServer {
 
 export {
   EphemeralScreenshotReaper,
+  EvalScriptGuard,
   McpStdioServer,
   PersistentBridgeClient,
   SchemaGuard,

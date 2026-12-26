@@ -1492,6 +1492,184 @@ class ServerSecurityTests(unittest.TestCase):
                 {"model": "MODEL_PLACEHOLDER_M402"},
             )
 
+    def test_chrome_eval_expression_file_caller_attribution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cid_a = "11112222-3333-4444-8888-aaaaaaaaaaaa"
+            cid_b = "11112222-3333-4444-8888-bbbbbbbbbbbb"
+            script_a = os.path.join(tmp, "audit_a.js")
+            script_b = os.path.join(tmp, "audit_b.js")
+
+            def write_eval_tr(cid: str, exp_file: str) -> None:
+                p = os.path.join(tmp, "brain", cid, ".system_generated", "logs")
+                os.makedirs(p, exist_ok=True)
+                step = {
+                    "step_index": 1,
+                    "created_at": "2026-12-26T10:00:00Z",
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [
+                        {
+                            "name": "call_mcp_tool",
+                            "args": {
+                                "ServerName": "chrome-bridge_local_chrome",
+                                "ToolName": "chrome_eval",
+                                "Arguments": {"tabId": 20, "expressionFile": exp_file},
+                            },
+                        }
+                    ],
+                }
+                with open(os.path.join(p, "transcript.jsonl"), "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps(step) + "\n")
+
+            write_eval_tr(cid_a, script_a)
+            write_eval_tr(cid_b, script_b)
+
+            client = nh.AntigravityHubClient(mock.MagicMock(), mock.MagicMock(), mock.MagicMock())
+            client._ag_dir = tmp
+            client.get_conversation_title = lambda c, **_kw: {"title": f"Group-{c[-4:]}"}
+
+            win_b, title_b = client.detect_active_browser_caller(
+                "eval",
+                {"tabId": 20, "expression": "(() => ({ tag: 'B' }))()"},
+                {
+                    "mcpCallId": "eval-file-b",
+                    "mcpToolName": "chrome_eval",
+                    "mcpToolArgs": {"tabId": 20, "expressionFile": script_b},
+                },
+            )
+            self.assertEqual(win_b, cid_b)
+            self.assertEqual(title_b, "Group-bbbb")
+
+            mismatch_cid, _ = client.detect_active_browser_caller(
+                "eval",
+                {"tabId": 20, "expression": "1"},
+                {
+                    "mcpCallId": "eval-file-miss",
+                    "mcpToolName": "chrome_eval",
+                    "mcpToolArgs": {"tabId": 20, "expressionFile": os.path.join(tmp, "other.js")},
+                },
+            )
+            self.assertEqual(mismatch_cid, "")
+
+    def test_mcp_server_expression_file_and_screenshot_dimensions(self) -> None:
+        import shutil
+        import threading
+
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin)
+        assert node_bin is not None
+
+        sock_base = "/tmp" if (sys.platform != "win32" and os.path.isdir("/tmp")) else None
+        fake_home = tempfile.mkdtemp(prefix="agmcp-", dir=sock_base)
+        try:
+            script_a = os.path.join(fake_home, "audit_a.js")
+            with open(script_a, "w", encoding="utf-8") as fh:
+                fh.write("(() => ({ tag: 'A', sum: 40 + 2 }))()")
+
+            rt_dir = os.path.join(fake_home, ".gemini", "chrome-bridge")
+            os.makedirs(rt_dir, mode=0o700, exist_ok=True)
+            with open(os.path.join(rt_dir, "secret.token"), "w", encoding="utf-8") as fh:
+                fh.write("f" * 64 + "\n")
+
+            endpoint = nh.resolve_default_ipc_endpoint(fake_home)
+            listener, _ = nh.create_ipc_listener(endpoint)
+            ihdr = struct.pack(">IIBBBBB", 780, 1688, 8, 6, 0, 0, 0)
+            png_bytes = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + ihdr + b"\x00\x00\x00\x00"
+            png_b64 = base64.b64encode(png_bytes).decode("ascii")
+            seen_reqs: list[dict] = []
+
+            def mock_broker() -> None:
+                conn, _ = listener.accept()
+                try:
+                    buf, authed = b"", False
+                    while True:
+                        chunk = conn.recv(65536)
+                        if not chunk:
+                            break
+                        buf += chunk
+                        while b"\n" in buf:
+                            raw_line, buf = buf.split(b"\n", 1)
+                            if not raw_line.strip():
+                                continue
+                            msg = json.loads(raw_line.decode("utf-8"))
+                            if not authed:
+                                authed = True
+                                conn.sendall(b'{"type":"auth_ok"}\n')
+                                continue
+                            seen_reqs.append(msg)
+                            res = (
+                                {"mimeType": "image/png", "dataBase64": png_b64}
+                                if msg["action"] == "screenshot"
+                                else {"value": {"evaluated": True}}
+                            )
+                            reply = json.dumps({"type": "res", "id": msg["id"], "ok": True, "result": res}) + "\n"
+                            conn.sendall(reply.encode("utf-8"))
+                finally:
+                    conn.close()
+
+            broker_thread = threading.Thread(target=mock_broker, daemon=True)
+            broker_thread.start()
+            save_shot = os.path.join(fake_home, "mobile_390.png")
+            frames = (
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "chrome_eval", "arguments": {"tabId": 20, "expressionFile": script_a}},
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "chrome_eval",
+                        "arguments": {"tabId": 20, "expressionFile": "~/.ssh/id_ed25519.js"},
+                    },
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "chrome_screenshot",
+                        "arguments": {"tabId": 20, "format": "png", "savePath": save_shot},
+                    },
+                },
+            )
+            try:
+                env = dict(os.environ, HOME=fake_home, USERPROFILE=fake_home, NODE_OPTIONS="")
+                responses: dict[int, dict] = {}
+                with subprocess.Popen(
+                    [node_bin, os.path.join(REPO_ROOT, "server", "mcp-server.mjs")],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=env,
+                    text=True,
+                ) as proc:
+                    assert proc.stdin is not None and proc.stdout is not None
+                    for frame in frames:
+                        proc.stdin.write(json.dumps(frame) + "\n")
+                        proc.stdin.flush()
+                        line = proc.stdout.readline()
+                        self.assertTrue(line, "Expected JSON-RPC response line")
+                        obj = json.loads(line)
+                        responses[obj["id"]] = obj
+                    proc.stdin.close()
+                    proc.wait(timeout=5)
+                    self.assertEqual(proc.returncode, 0)
+                self.assertEqual(responses[1]["result"]["serverInfo"]["version"], "3.9.0")
+                self.assertNotIn("isError", responses[2]["result"])
+                self.assertTrue(responses[3]["result"]["isError"])
+                self.assertIn("(image/png, 780x1688)", responses[4]["result"]["content"][0]["text"])
+                self.assertEqual(seen_reqs[0]["params"]["expression"], "(() => ({ tag: 'A', sum: 40 + 2 }))()")
+                self.assertEqual(seen_reqs[0]["meta"]["mcpToolArgs"], {"tabId": 20, "expressionFile": script_a})
+            finally:
+                listener.close()
+                broker_thread.join(timeout=2.0)
+        finally:
+            shutil.rmtree(fake_home, ignore_errors=True)
+
     def test_cross_manifest_version_parity(self) -> None:
         with open(os.path.join(REPO_ROOT, "extension", "manifest.json"), encoding="utf-8") as fh:
             ext_ver = json.load(fh)["version"]
@@ -1499,6 +1677,7 @@ class ServerSecurityTests(unittest.TestCase):
             plug_ver = json.load(fh)["version"]
         with open(os.path.join(REPO_ROOT, "plugin", "mcp_config.json"), encoding="utf-8") as fh:
             mcp_cfg_ver = json.load(fh)["mcpServers"]["local_chrome"]["env"]["AG_CHROME_BRIDGE_VERSION"]
+        self.assertEqual(ext_ver, "3.9.0")
         self.assertEqual(ext_ver, plug_ver)
         self.assertEqual(ext_ver, mcp_cfg_ver)
         self.assertEqual(ext_ver, nh.BROKER_VERSION)

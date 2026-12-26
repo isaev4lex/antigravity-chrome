@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Antigravity Chrome Native Messaging Host, Kernel-Verified Local IPC Broker,
-and Local Antigravity Conversation Bridge (v3.8.0).
+and Local Antigravity Conversation Bridge (v3.9.0).
 
 Security Architecture (OWASP Top 10 Hardened, macOS + Linux + Windows):
 - Zero TCP listeners: Binds an atomic 0600 AF_UNIX socket (macOS/Linux) or current-user-DACL Named Pipe (Windows).
@@ -80,7 +80,7 @@ from platform_security import (  # noqa: E402
 if IS_WINDOWS:
     import msvcrt
 
-BROKER_VERSION = "3.8.0"
+BROKER_VERSION = "3.9.0"
 MAX_SOCKET_LINE_BYTES = 16 * 1024 * 1024
 MAX_CHROME_FRAME_BYTES = 64 * 1024 * 1024
 MAX_HOST_TO_CHROME_BYTES = 980_000
@@ -95,13 +95,13 @@ CALLER_TICKET_TTL_SECONDS = 30.0
 IDENTITY_ARG_KEYS: tuple[str, ...] = (
     "tabId", "url", "urls", "filePath", "savePath", "ref", "selector", "query",
     "text", "urlIncludes", "fromRef", "toRef", "fromSelector", "toSelector",
-    "triggerSelector", "triggerText", "frameUrlIncludes", "key", "expression",
+    "triggerSelector", "triggerText", "frameUrlIncludes", "key", "expression", "expressionFile",
     "method", "mode", "urlFilter", "windowId",
 )
 
 STRING_TOOL_ARG_KEYS: frozenset[str] = frozenset(
     {
-        "ServerName", "ToolName", "button", "expression", "filePath", "filter",
+        "ServerName", "ToolName", "button", "expression", "expressionFile", "filePath", "filter",
         "format", "frameUrlIncludes", "fromRef", "fromSelector", "key", "label",
         "level", "method", "mode", "promptText", "query", "ref", "rootRef",
         "savePath", "selector", "state", "text", "toRef", "toSelector",

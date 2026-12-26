@@ -53,7 +53,7 @@ server/
 ├── platform_security.py               # Cross-platform kernel inspectors (XNU / Linux /proc / Win32) & signature verifiers
 ├── win32_ipc.py                       # Windows SDDL OVERLAPPED Named Pipe + NT PEB / WinVerifyTrust inspector
 ├── mcp-server.mjs                     # SchemaGuard + PersistentBridgeClient + McpStdioServer
-├── screenshot-file-guard.mjs          # ScreenshotFileGuard (OWASP-hardened atomic 0600 screenshot writer)
+├── screenshot-file-guard.mjs          # ScreenshotFileGuard + EvalScriptGuard (0600 WxH screenshot writer & zero-token .js/.mjs eval loader)
 ├── ephemeral-screenshot-reaper.mjs    # EphemeralScreenshotReaper (TTL auto-cleanup preserving active/cited images)
 ├── upload-file-guard.mjs              # UploadFileGuard (OWASP-hardened local file reader & zero-dialog DOM/picker injector)
 └── pre-invocation-hook.py             # Antigravity PreInvocation hook injecting visible USER_INPUT steps from Side Panel
@@ -194,8 +194,8 @@ python3 scripts/test.py
 | `chrome_scroll` | Auto-detaches | Scroll window or scrollable container (`ref` or `selector`) |
 | `chrome_handle_dialog` | Auto-detaches | Accept or dismiss `alert`, `confirm`, `prompt`, or `beforeunload` modal dialogs |
 | `chrome_read_console` | Auto-detaches | Read buffered console logs/warnings/errors and uncaught page exceptions |
-| `chrome_eval` | Auto-detaches | Evaluate JS expression via CDP (`awaitPromise`, `frameUrlIncludes`) |
-| `chrome_screenshot` | Auto-detaches | Capture clean viewport or full-page screenshot (double-rAF HUD cloak + safe `savePath`) |
+| `chrome_eval` | Auto-detaches | Evaluate inline JS `expression` or local `.js`/`.mjs` `expressionFile` via CDP (`awaitPromise`, `frameUrlIncludes`) |
+| `chrome_screenshot` | Auto-detaches | Capture clean viewport or full-page screenshot (double-rAF HUD cloak + safe `savePath` with `WxH` pixel receipt) |
 | `chrome_cdp` | Auto-detaches | Send tab-scoped CDP command (cookie-exfiltration & browser-escape methods blocked) |
 | `chrome_detach` | - | Immediately detach debugger from one or all tabs |
 

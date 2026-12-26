@@ -35,7 +35,7 @@ description: Control the user's live signed-in Google Chrome via the Antigravity
 - `chrome_scroll` - scroll window or container (`ref` or `selector`, trusted `mouseWheel`, auto-detaches debugger).
 - `chrome_handle_dialog` - accept or dismiss open `alert` / `confirm` / `prompt` / `beforeunload` dialogs.
 - `chrome_read_console` - read buffered console messages (`error`, `warn`, `log`) and uncaught page exceptions.
-- `chrome_eval` - evaluate JS via extension CDP (`expression`, `awaitPromise`, `frameUrlIncludes?`).
-- `chrome_screenshot` - capture clean viewport or full-page screenshot (HUD cloaked with double-rAF compositor flush; safe `savePath`).
+- `chrome_eval` - evaluate JS via extension CDP (`expression` or zero-token local `.js`/`.mjs` `expressionFile`, `awaitPromise`, `frameUrlIncludes?`).
+- `chrome_screenshot` - capture clean viewport or full-page screenshot (HUD cloaked with double-rAF compositor flush; safe `savePath` returning verified `WxH` pixel dimensions).
 - `chrome_cdp` - tab-scoped CDP command (cookie/credential exfiltration methods blocked).
 - `chrome_detach` - immediately detach debugger (also auto-detaches after 6s idle).

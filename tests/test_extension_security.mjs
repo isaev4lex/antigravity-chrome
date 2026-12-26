@@ -18,6 +18,7 @@ const REPO_ROOT = path.resolve(path.dirname(url.fileURLToPath(import.meta.url)),
 
 import {
   EphemeralScreenshotReaper,
+  EvalScriptGuard,
   McpStdioServer,
   SchemaGuard,
   ScreenshotFileGuard,
@@ -1858,6 +1859,272 @@ async function runTests() {
       assert.equal(fs.existsSync(userUploadedImg), true, ".user_uploaded attachment must NEVER be touched");
     } finally {
       fs.rmSync(reaperRoot, { recursive: true, force: true });
+    }
+  }
+
+  console.log("8. Testing EvalScriptGuard (expressionFile) & ScreenshotFileGuard WxH receipts...");
+  {
+    const makePngBase64 = (width, height) => {
+      const buf = Buffer.alloc(33);
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buf, 0);
+      buf.writeUInt32BE(13, 8);
+      buf.write("IHDR", 12, "ascii");
+      buf.writeUInt32BE(width, 16);
+      buf.writeUInt32BE(height, 20);
+      buf[24] = 8;
+      buf[25] = 6;
+      return buf.toString("base64");
+    };
+
+    const makeJpegBase64 = (width, height, sofMarker = 0xc0) => {
+      // SOI (FF D8) + APP0 (FF E0, len=16) + fill FF + SOF (FF C0/C2, len=11) + EOI (FF D9)
+      const buf = Buffer.alloc(34);
+      buf[0] = 0xff;
+      buf[1] = 0xd8;
+      buf[2] = 0xff;
+      buf[3] = 0xe0;
+      buf.writeUInt16BE(16, 4);
+      buf.write("JFIF\0", 6, "ascii");
+      buf[20] = 0xff;
+      buf[21] = 0xff;
+      buf[22] = sofMarker;
+      buf.writeUInt16BE(11, 23);
+      buf[25] = 8;
+      buf.writeUInt16BE(height, 26);
+      buf.writeUInt16BE(width, 28);
+      buf[30] = 3;
+      buf[32] = 0xff;
+      buf[33] = 0xd9;
+      return buf.toString("base64");
+    };
+
+    assert.deepEqual(
+      ScreenshotFileGuard.extractBase64Dimensions(makePngBase64(2880, 1800), "png"),
+      { width: 2880, height: 1800 }
+    );
+    assert.deepEqual(
+      ScreenshotFileGuard.extractBase64Dimensions(makeJpegBase64(780, 1688, 0xc2), "jpeg"),
+      { width: 780, height: 1688 }
+    );
+    assert.equal(ScreenshotFileGuard.extractBase64Dimensions("iVBORw0KGgo=", "png"), null);
+
+    // Scoped ~/.gemini/config/plugins exception vs blocked ~/.gemini/config & ~/.gemini/chrome-bridge
+    EvalScriptGuard._assertAllowedEvalPath(
+      path.join(
+        os.homedir(),
+        ".gemini",
+        "config",
+        "plugins",
+        "senior-standards",
+        "skills",
+        "product-ui-ux-qa",
+        "scripts",
+        "audit_dom_geometry.js"
+      )
+    );
+    expectThrows(
+      () => EvalScriptGuard._assertAllowedEvalPath(path.join(os.homedir(), ".gemini", "config", "secret.js")),
+      /protected directory/,
+      "Block ~/.gemini/config outside plugins"
+    );
+    expectThrows(
+      () => EvalScriptGuard._assertAllowedEvalPath(path.join(os.homedir(), ".gemini", "chrome-bridge", "evil.js")),
+      /protected directory/,
+      "Block ~/.gemini/chrome-bridge"
+    );
+
+    const evalTmp = fs.mkdtempSync(path.join(os.tmpdir(), "ag-eval-guard-"));
+    try {
+      const validJs = path.join(evalTmp, "geometry_probe.js");
+      const validMjs = path.join(evalTmp, "helper_probe.MJS");
+      const nonJsTxt = path.join(evalTmp, "notes.txt");
+      const emptyJs = path.join(evalTmp, "empty.js");
+      const hugeJs = path.join(evalTmp, "oversized.js");
+
+      fs.writeFileSync(validJs, "(() => ({ ok: true, vw: 1440 }))()");
+      fs.writeFileSync(validMjs, "\uFEFF(() => ({ mjs: true }))()");
+      fs.writeFileSync(nonJsTxt, "(() => 1)()");
+      fs.writeFileSync(emptyJs, "");
+      fs.writeFileSync(hugeJs, "a".repeat(520 * 1024));
+
+      const resolvedMjs = EvalScriptGuard.resolveEvalExpression({
+        tabId: 20,
+        expressionFile: validMjs,
+        awaitPromise: true,
+      });
+      assert.equal("expressionFile" in resolvedMjs, false, "expressionFile must be stripped before bridge invoke");
+      assert.equal(resolvedMjs.expression, "(() => ({ mjs: true }))()");
+
+      // End-to-end McpStdioServer tools/call for chrome_eval(expressionFile) + chrome_screenshot(savePath) WxH
+      const bridgeCalls = [];
+      const rpcReplies = [];
+      const realPng2x = makePngBase64(2880, 1800);
+      const realJpgMobile = makeJpegBase64(780, 3240, 0xc0);
+      const evalShotSrv = new McpStdioServer(
+        {
+          async invoke(action, args, _timeoutMs, meta) {
+            bridgeCalls.push({ action, args, meta });
+            if (action === "eval") {
+              return { value: (0, eval)(args.expression) };
+            }
+            if (action === "screenshot") {
+              return args.format === "png"
+                ? { mimeType: "image/png", dataBase64: realPng2x }
+                : { mimeType: "image/jpeg", dataBase64: realJpgMobile };
+            }
+            return { ok: true };
+          },
+          close() {},
+        },
+        TOOL_DEFINITIONS
+      );
+      evalShotSrv._writeRpc = (m) => rpcReplies.push(m);
+
+      await evalShotSrv._dispatchRpc({
+        jsonrpc: "2.0",
+        id: 301,
+        method: "tools/call",
+        params: {
+          name: "chrome_eval",
+          arguments: { tabId: 20, expressionFile: validJs, awaitPromise: true },
+        },
+      });
+      assert.equal(rpcReplies.at(-1)?.result?.isError, undefined);
+      assert.match(rpcReplies.at(-1)?.result?.content?.[0]?.text || "", /"vw": 1440/);
+      assert.equal(bridgeCalls.at(-1)?.action, "eval");
+      assert.equal("expressionFile" in bridgeCalls.at(-1).args, false);
+      assert.equal(bridgeCalls.at(-1)?.meta?.mcpToolArgs?.expressionFile, validJs);
+      assert.equal("expression" in (bridgeCalls.at(-1)?.meta?.mcpToolArgs || {}), false);
+
+      // Rejections: ~/.ssh, ~/.aws, ~/.gnupg, ~/.kube, ~/.config/gcloud, /etc, /var, /System, non-.js, 0-byte, >512KB, both, neither
+      const blockedCandidates = [
+        "~/.ssh/id_ed25519.js",
+        path.join(os.homedir(), ".ssh", "probe.js"),
+        path.join(os.homedir(), ".aws", "creds.js"),
+        path.join(os.homedir(), ".gnupg", "key.js"),
+        path.join(os.homedir(), ".kube", "config.js"),
+        path.join(os.homedir(), ".config", "gcloud", "adc.js"),
+        ...(process.platform === "win32"
+          ? [path.join(process.env.SystemRoot || "C:\\Windows", "win.js")]
+          : ["/etc/evil.js", "/var/evil.js", ...(process.platform === "darwin" ? ["/System/evil.js"] : [])]),
+      ];
+      for (const badFile of blockedCandidates) {
+        await evalShotSrv._dispatchRpc({
+          jsonrpc: "2.0",
+          id: 302,
+          method: "tools/call",
+          params: { name: "chrome_eval", arguments: { tabId: 20, expressionFile: badFile } },
+        });
+        assert.equal(rpcReplies.at(-1)?.result?.isError, true, `Must block ${badFile}`);
+        assert.match(rpcReplies.at(-1)?.result?.content?.[0]?.text || "", /protected directory/);
+      }
+
+      // Leaf symlink & inner directory symlink escaping to blocked directory
+      const leafSym = path.join(evalTmp, "leaf_link.js");
+      const dirSym = path.join(evalTmp, "ssh_escape_dir");
+      let symlinksOk = false;
+      try {
+        fs.symlinkSync(validJs, leafSym);
+        fs.symlinkSync(path.join(os.homedir(), ".ssh"), dirSym);
+        symlinksOk = true;
+      } catch (err) {
+        if (process.platform !== "win32" || err.code !== "EPERM") throw err;
+      }
+      if (symlinksOk) {
+        expectThrows(
+          () => EvalScriptGuard.resolveEvalExpression({ tabId: 20, expressionFile: leafSym }),
+          /symbolic link/,
+          "Reject leaf symlink at expressionFile"
+        );
+        expectThrows(
+          () =>
+            EvalScriptGuard.resolveEvalExpression({
+              tabId: 20,
+              expressionFile: path.join(dirSym, "escaped.js"),
+            }),
+          /protected directory/,
+          "Reject directory symlink escaping into ~/.ssh"
+        );
+      }
+
+      for (const [badArgs, errRe, label] of [
+        [{ tabId: 20, expressionFile: nonJsTxt }, /\.js or \.mjs/, "Reject non-.js/.mjs extension"],
+        [{ tabId: 20, expressionFile: emptyJs }, /empty 0-byte/, "Reject 0-byte script"],
+        [{ tabId: 20, expressionFile: hugeJs }, /exceeds maximum size/, "Reject >512 KiB script"],
+        [
+          { tabId: 20, expression: "1 + 1", expressionFile: validJs },
+          /not both/,
+          "Reject both expression and expressionFile",
+        ],
+        [{ tabId: 20 }, /Missing required argument "expression"/, "Reject neither set"],
+        [
+          { tabId: 20, expression: "   " },
+          /Missing required argument "expression"/,
+          "Reject whitespace-only expression",
+        ],
+      ]) {
+        await evalShotSrv._dispatchRpc({
+          jsonrpc: "2.0",
+          id: 303,
+          method: "tools/call",
+          params: { name: "chrome_eval", arguments: badArgs },
+        });
+        assert.equal(rpcReplies.at(-1)?.result?.isError, true, label);
+        assert.match(rpcReplies.at(-1)?.result?.content?.[0]?.text || "", errRe, label);
+      }
+
+      // Hidden dotfile / dot-directory exfiltration attempts (e.g. .env.js, .pm2/ecosystem.config.js) MUST be rejected
+      const dotDir = path.join(evalTmp, ".pm2");
+      fs.mkdirSync(dotDir, { recursive: true });
+      const hiddenCfgJs = path.join(dotDir, "ecosystem.config.js");
+      fs.writeFileSync(hiddenCfgJs, "module.exports = { secret: 1 };\n", "utf8");
+      const dotEnvJs = path.join(evalTmp, ".env.js");
+      fs.writeFileSync(dotEnvJs, "window.__leak = 1;\n", "utf8");
+      assert.throws(
+        () => EvalScriptGuard.resolveEvalExpression({ tabId: 20, expressionFile: hiddenCfgJs }),
+        /hidden dotfile or dot-directory/i,
+        "Dot-directory .pm2/ecosystem.config.js must be blocked"
+      );
+      assert.throws(
+        () => EvalScriptGuard.resolveEvalExpression({ tabId: 20, expressionFile: dotEnvJs }),
+        /hidden dotfile or dot-directory/i,
+        "Hidden dotfile .env.js must be blocked"
+      );
+
+      // Verify chrome_screenshot(savePath=...) embeds exact (image/png, WxH) and (image/jpeg, WxH)
+      const shotPngOut = path.join(evalTmp, "desktop_1440_2x.png");
+      const shotJpgOut = path.join(evalTmp, "mobile_390_full.jpg");
+      await evalShotSrv._dispatchRpc({
+        jsonrpc: "2.0",
+        id: 304,
+        method: "tools/call",
+        params: {
+          name: "chrome_screenshot",
+          arguments: { tabId: 20, format: "png", savePath: shotPngOut },
+        },
+      });
+      assert.match(
+        rpcReplies.at(-1)?.result?.content?.[0]?.text || "",
+        /\(image\/png, 2880x1800\)$/,
+        "PNG screenshot savePath receipt must report exact IHDR WxH"
+      );
+
+      await evalShotSrv._dispatchRpc({
+        jsonrpc: "2.0",
+        id: 305,
+        method: "tools/call",
+        params: {
+          name: "chrome_screenshot",
+          arguments: { tabId: 20, format: "jpeg", fullPage: true, savePath: shotJpgOut },
+        },
+      });
+      assert.match(
+        rpcReplies.at(-1)?.result?.content?.[0]?.text || "",
+        /\(image\/jpeg, 780x3240\)$/,
+        "JPEG screenshot savePath receipt must report exact SOF WxH"
+      );
+    } finally {
+      fs.rmSync(evalTmp, { recursive: true, force: true });
     }
   }
 
