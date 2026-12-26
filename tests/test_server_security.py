@@ -1492,6 +1492,17 @@ class ServerSecurityTests(unittest.TestCase):
                 {"model": "MODEL_PLACEHOLDER_M402"},
             )
 
+    def test_cross_manifest_version_parity(self) -> None:
+        with open(os.path.join(REPO_ROOT, "extension", "manifest.json"), encoding="utf-8") as fh:
+            ext_ver = json.load(fh)["version"]
+        with open(os.path.join(REPO_ROOT, "plugin", "plugin.json"), encoding="utf-8") as fh:
+            plug_ver = json.load(fh)["version"]
+        with open(os.path.join(REPO_ROOT, "plugin", "mcp_config.json"), encoding="utf-8") as fh:
+            mcp_cfg_ver = json.load(fh)["mcpServers"]["local_chrome"]["env"]["AG_CHROME_BRIDGE_VERSION"]
+        self.assertEqual(ext_ver, plug_ver)
+        self.assertEqual(ext_ver, mcp_cfg_ver)
+        self.assertEqual(ext_ver, nh.BROKER_VERSION)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

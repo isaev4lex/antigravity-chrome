@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Antigravity Chrome Native Messaging Host, Kernel-Verified Local IPC Broker,
-and Local Antigravity Conversation Bridge (v3.7.7).
+and Local Antigravity Conversation Bridge (v3.8.0).
 
 Security Architecture (OWASP Top 10 Hardened, macOS + Linux + Windows):
 - Zero TCP listeners: Binds an atomic 0600 AF_UNIX socket (macOS/Linux) or current-user-DACL Named Pipe (Windows).
@@ -80,7 +80,7 @@ from platform_security import (  # noqa: E402
 if IS_WINDOWS:
     import msvcrt
 
-BROKER_VERSION = "3.7.7"
+BROKER_VERSION = "3.8.0"
 MAX_SOCKET_LINE_BYTES = 16 * 1024 * 1024
 MAX_CHROME_FRAME_BYTES = 64 * 1024 * 1024
 MAX_HOST_TO_CHROME_BYTES = 980_000
@@ -1293,11 +1293,16 @@ class AntigravityHubClient:
         if not UUID_RE.match(cid):
             return
         conv_dir = os.path.join(self._pending_msg_root, cid)
-        try:
-            if os.path.isdir(conv_dir) and not os.path.islink(conv_dir):
-                shutil.rmtree(conv_dir, ignore_errors=True)
-        except OSError:
-            return
+        brain_root = os.path.join(os.path.expanduser("~"), ".gemini", "antigravity", "brain")
+        conv_brain = os.path.join(brain_root, cid)
+        scratch_dir = os.path.join(conv_brain, "scratch")
+        safe_scratch = not os.path.islink(brain_root) and not os.path.islink(conv_brain)
+        for target_dir, ok in ((conv_dir, True), (scratch_dir, safe_scratch)):
+            try:
+                if ok and os.path.isdir(target_dir) and not os.path.islink(target_dir):
+                    shutil.rmtree(target_dir, ignore_errors=True)
+            except OSError:
+                continue
 
     def _purge_pending_messages(self, cid: str) -> None:
         if not UUID_RE.match(cid):

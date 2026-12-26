@@ -52,7 +52,9 @@ server/
 ├── native-host.py                     # NativeBridgeBroker + AntigravityHubClient + PeerSecurityGuard
 ├── platform_security.py               # Cross-platform kernel inspectors (XNU / Linux /proc / Win32) & signature verifiers
 ├── win32_ipc.py                       # Windows SDDL OVERLAPPED Named Pipe + NT PEB / WinVerifyTrust inspector
-├── mcp-server.mjs                     # SchemaGuard + ScreenshotFileGuard + PersistentBridgeClient + McpStdioServer
+├── mcp-server.mjs                     # SchemaGuard + PersistentBridgeClient + McpStdioServer
+├── screenshot-file-guard.mjs          # ScreenshotFileGuard (OWASP-hardened atomic 0600 screenshot writer)
+├── ephemeral-screenshot-reaper.mjs    # EphemeralScreenshotReaper (TTL auto-cleanup preserving active/cited images)
 ├── upload-file-guard.mjs              # UploadFileGuard (OWASP-hardened local file reader & zero-dialog DOM/picker injector)
 └── pre-invocation-hook.py             # Antigravity PreInvocation hook injecting visible USER_INPUT steps from Side Panel
 plugin/

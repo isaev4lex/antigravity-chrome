@@ -17,6 +17,7 @@ import url from "node:url";
 const REPO_ROOT = path.resolve(path.dirname(url.fileURLToPath(import.meta.url)), "..");
 
 import {
+  EphemeralScreenshotReaper,
   McpStdioServer,
   SchemaGuard,
   ScreenshotFileGuard,
@@ -1736,6 +1737,127 @@ async function runTests() {
       await emuPool.detach(42);
     } finally {
       globalThis.chrome = origChrome;
+    }
+
+    // Verify EphemeralScreenshotReaper auto-cleans stale scratch/ephemeral screenshots while preserving fresh, Markdown-embedded, .user_uploaded, and user-folder saves
+    const reaperRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ag-reaper-test-"));
+    try {
+      const fakeBrain = path.join(reaperRoot, "brain");
+      const ledgerPath = path.join(reaperRoot, "ephemeral-screenshots.json");
+      const userDesk = path.join(reaperRoot, "Desktop");
+      const staleCid = "11111111-2222-3333-4444-555555555555";
+      const activeCid = "22222222-2222-3333-4444-555555555555";
+      const staleConv = path.join(fakeBrain, staleCid);
+      const activeConv = path.join(fakeBrain, activeCid);
+      for (const d of [
+        path.join(staleConv, "scratch", "sub"),
+        path.join(staleConv, ".user_uploaded"),
+        path.join(staleConv, ".system_generated", "logs"),
+        path.join(activeConv, "scratch"),
+        path.join(activeConv, ".system_generated", "logs"),
+        userDesk,
+      ]) {
+        fs.mkdirSync(d, { recursive: true });
+      }
+      const nowMs = Date.now();
+      const oldSec = (nowMs - 2 * 3600 * 1000) / 1000;
+      const staleTx = path.join(staleConv, ".system_generated", "logs", "transcript.jsonl");
+      const activeTx = path.join(activeConv, ".system_generated", "logs", "transcript.jsonl");
+      fs.writeFileSync(staleTx, "{}\n");
+      fs.utimesSync(staleTx, oldSec, oldSec);
+      fs.writeFileSync(activeTx, "{}\n");
+
+      const opts = { brainDir: fakeBrain, ledgerPath, tmpRoots: [path.join(reaperRoot, "tmp").toLowerCase()], nowMs };
+      const staleScratchShot = ScreenshotFileGuard.writeSafe(
+        path.join(staleConv, "scratch", "sub", "gabriela.jpg"),
+        "iVBORw0KGgo=",
+        opts
+      );
+      const staleTopQa = ScreenshotFileGuard.writeSafe(
+        path.join(staleConv, "qa_1440.png"),
+        "iVBORw0KGgo=",
+        opts
+      );
+      const embeddedArtifactImg = ScreenshotFileGuard.writeSafe(
+        path.join(staleConv, "architecture.png"),
+        "iVBORw0KGgo=",
+        opts
+      );
+      const activeScratchShot = ScreenshotFileGuard.writeSafe(
+        path.join(activeConv, "scratch", "inflight.png"),
+        "iVBORw0KGgo=",
+        opts
+      );
+      const userDesktopSave = ScreenshotFileGuard.writeSafe(
+        path.join(userDesk, "my_receipt.png"),
+        "iVBORw0KGgo=",
+        opts
+      );
+      const userUploadedImg = path.join(staleConv, ".user_uploaded", "media_1.png");
+      fs.writeFileSync(userUploadedImg, "user");
+      const urlEncodedArtifactImg = ScreenshotFileGuard.writeSafe(
+        path.join(staleConv, "scratch", "Architecture Overview.png"),
+        "iVBORw0KGgo=",
+        opts
+      );
+      const replyCitedScratchImg = ScreenshotFileGuard.writeSafe(
+        path.join(staleConv, "scratch", "delivered_receipt.png"),
+        "iVBORw0KGgo=",
+        opts
+      );
+      // Post-write directory-swap TOCTOU symlink simulation in tmp
+      const swapDir = path.join(reaperRoot, "tmp", "swap_sub");
+      fs.mkdirSync(swapDir, { recursive: true });
+      const swappedLedgerTarget = ScreenshotFileGuard.writeSafe(
+        path.join(swapDir, "victim.png"),
+        "iVBORw0KGgo=",
+        opts
+      );
+      const outsideVictim = path.join(userDesk, "victim.png");
+      fs.writeFileSync(outsideVictim, "precious");
+      fs.rmSync(swapDir, { recursive: true, force: true });
+      fs.symlinkSync(userDesk, swapDir);
+
+      fs.writeFileSync(
+        path.join(staleConv, "summary.md"),
+        "![Arch](./architecture.png)\n![Overview](scratch/Architecture%20Overview.png)\n"
+      );
+      fs.writeFileSync(
+        staleTx,
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          content: `Saved receipt at [delivered_receipt.png](file://${replyCitedScratchImg}).`,
+        }) + "\n"
+      );
+      fs.utimesSync(staleTx, oldSec, oldSec);
+
+      for (const f of [
+        staleScratchShot,
+        staleTopQa,
+        embeddedArtifactImg,
+        urlEncodedArtifactImg,
+        replyCitedScratchImg,
+        activeScratchShot,
+        userDesktopSave,
+        outsideVictim,
+        userUploadedImg,
+      ]) {
+        fs.utimesSync(f, oldSec, oldSec);
+      }
+
+      const removed = EphemeralScreenshotReaper.sweepStale({ ...opts, force: true });
+      assert.equal(removed, 2, "Must reap only stale unreferenced scratch and top-level QA captures");
+      assert.equal(fs.existsSync(staleScratchShot), false, "Stale scratch/sub/gabriela.jpg must be deleted");
+      assert.equal(fs.existsSync(staleTopQa), false, "Stale unreferenced top-level qa_1440.png must be deleted");
+      assert.equal(fs.existsSync(embeddedArtifactImg), true, "Markdown-referenced artifact image must be preserved");
+      assert.equal(fs.existsSync(urlEncodedArtifactImg), true, "URL-encoded Markdown artifact image must be preserved");
+      assert.equal(fs.existsSync(replyCitedScratchImg), true, "Reply-cited scratch screenshot must be preserved across TTL");
+      assert.equal(fs.existsSync(outsideVictim), true, "Post-write symlink directory swap must NEVER delete outside file");
+      assert.equal(fs.existsSync(activeScratchShot), true, "Active conversation scratch screenshot must be preserved");
+      assert.equal(fs.existsSync(userDesktopSave), true, "User Desktop screenshot must NEVER be auto-deleted");
+      assert.equal(fs.existsSync(userUploadedImg), true, ".user_uploaded attachment must NEVER be touched");
+    } finally {
+      fs.rmSync(reaperRoot, { recursive: true, force: true });
     }
   }
 

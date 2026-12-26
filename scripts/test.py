@@ -32,6 +32,8 @@ AST_CHECK_FILES = [
 
 JS_FILES = [
     "server/mcp-server.mjs",
+    "server/ephemeral-screenshot-reaper.mjs",
+    "server/screenshot-file-guard.mjs",
     "server/upload-file-guard.mjs",
     "extension/background/constants.js",
     "extension/background/security-policy.js",
